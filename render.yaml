@@ -1,11 +1,11 @@
 services:
   - type: web
     name: bankrdv-whatsapp
-    runtime: image              # ← Changement clé : utilise Docker
+    runtime: image              
     repo: https://github.com/LawinFranck/whatsapp-bot
     region: frankfurt
     plan: free
-    dockerfilePath: ./Dockerfile   # ← Utilise le Dockerfile
+    dockerfilePath: ./Dockerfile
     branch: main
     
     envVars:
