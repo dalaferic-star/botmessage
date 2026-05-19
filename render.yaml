@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: bankrdv-whatsapp
+    env: node
+    region: frankfurt   # Frankfurt = plus proche de l'Afrique de l'Ouest
+    plan: free           # Changer en "starter" ($7/mois) pour éviter le mode veille
+
+    buildCommand: npm install
+    startCommand: node index.js
+
+    # Variables d'environnement (à définir aussi dans le Dashboard Render)
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3001
+      - key: WHATSAPP_BOT_SECRET
+        sync: false   # Render demandera la valeur dans le dashboard (jamais visible)
+
+    # Health check — maintient le service actif
+    healthCheckPath: /health
