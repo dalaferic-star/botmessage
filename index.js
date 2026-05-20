@@ -39,11 +39,8 @@ async function startBot() {
             ],
             headless: chromium.headless,
             timeout: 90000
-        },
-        webVersionCache: {
-            type: 'remote',
-            remotePath: 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.2412.54.html'
         }
+        // webVersionCache supprimé — il causait l'erreur getChat
     });
 
     let botReady = false;
@@ -59,7 +56,6 @@ async function startBot() {
     client.on('disconnected', (reason) => {
         botReady = false;
         console.log('❌ Déconnecté :', reason);
-        // Tentative de reconnexion automatique
         setTimeout(() => {
             console.log('🔄 Tentative de reconnexion...');
             client.initialize().catch(e => console.error('Reconnexion échouée:', e.message));
@@ -68,7 +64,6 @@ async function startBot() {
 
     client.initialize().catch(e => console.error('Init error:', e.message));
 
-    // Health check
     app.get('/health', (req, res) => res.json({
         status: 'ok',
         whatsapp: botReady ? 'connecté' : 'en_attente_QR',
@@ -83,24 +78,26 @@ async function startBot() {
             if (!botReady)
                 return res.status(503).json({ error: 'Bot non connecté — voir logs Render pour QR' });
 
-            // Formatage du numéro (Bénin +229)
+            // Formatage numéro Bénin
             let num = phone.replace(/\D/g, '');
             if (!num.startsWith('229') && num.length === 8) num = '229' + num;
             const chatId = num + '@c.us';
 
-            // ⚠️  isRegisteredUser() supprimé : incompatible avec le système LID
-            // de WhatsApp. On envoie directement et on gère l'erreur si besoin.
-            await client.sendMessage(chatId, message);
+            // FIX : getChatById d'abord, puis sendMessage sur le chat
+            // évite l'erreur "Cannot read properties of undefined (reading 'getChat')"
+            const chat = await client.getChatById(chatId);
+            await chat.sendMessage(message);
 
             if (pdfBase64 && pdfName)
-                await client.sendMessage(chatId, new MessageMedia('application/pdf', pdfBase64, pdfName));
+                await chat.sendMessage(new MessageMedia('application/pdf', pdfBase64, pdfName));
 
+            console.log(`✅ Message envoyé à ${num}`);
             res.json({ success: true, phone: num });
+
         } catch (err) {
             console.error('Erreur envoi:', err.message);
 
-            // Erreur LID résiduelle ou numéro inexistant
-            if (err.message.includes('LID') || err.message.includes('not found'))
+            if (err.message.includes('not found') || err.message.includes('invalid'))
                 return res.status(404).json({ error: 'Numéro introuvable sur WhatsApp' });
 
             res.status(500).json({ error: err.message });
