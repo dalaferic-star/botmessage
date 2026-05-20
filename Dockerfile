@@ -1,12 +1,9 @@
-FROM node:18-slim
+FROM node:18-bullseye-slim
 
-# Installer Chrome + dépendances
+# Installer Chromium + dépendances via apt (fiable, pas de wget .deb)
 RUN apt-get update && apt-get install -y \
-    wget \
-    gnupg \
-    ca-certificates \
+    chromium \
     fonts-liberation \
-    libappindicator3-1 \
     libasound2 \
     libatk-bridge2.0-0 \
     libatk1.0-0 \
@@ -20,25 +17,23 @@ RUN apt-get update && apt-get install -y \
     libxcomposite1 \
     libxdamage1 \
     libxrandr2 \
-    xdg-utils \
+    libxss1 \
+    libxtst6 \
     --no-install-recommends \
-    && wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-    && dpkg -i google-chrome-stable_current_amd64.deb || apt-get -fy install \
-    && rm google-chrome-stable_current_amd64.deb \
-    && apt-get clean
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copier package.json d'abord (pour cache Docker)
+# Copier package.json d'abord (cache Docker)
 COPY package*.json ./
 RUN npm install
 
 # Copier le reste du code
 COPY . .
 
-# Configurer Puppeteer
+# Pointer Puppeteer vers Chromium installé par apt
 ENV PUPPETEER_SKIP_DOWNLOAD=true
-ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
 EXPOSE 3000
 
