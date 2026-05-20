@@ -52,11 +52,23 @@ async function startBot() {
         console.log('\n══ SCANNEZ CE QR CODE AVEC VOTRE WHATSAPP ══');
         qrcode.generate(qr, { small: true });
     });
-    client.on('ready', () => { botReady = true; console.log('✅ Bot WhatsApp PRÊT !'); });
-    client.on('disconnected', (r) => { botReady = false; console.log('❌ Déconnecté :', r); });
+    client.on('ready', () => {
+        botReady = true;
+        console.log('✅ Bot WhatsApp PRÊT !');
+    });
+    client.on('disconnected', (reason) => {
+        botReady = false;
+        console.log('❌ Déconnecté :', reason);
+        // Tentative de reconnexion automatique
+        setTimeout(() => {
+            console.log('🔄 Tentative de reconnexion...');
+            client.initialize().catch(e => console.error('Reconnexion échouée:', e.message));
+        }, 5000);
+    });
+
     client.initialize().catch(e => console.error('Init error:', e.message));
 
-    // Health check — Render l'utilise pour maintenir le service actif
+    // Health check
     app.get('/health', (req, res) => res.json({
         status: 'ok',
         whatsapp: botReady ? 'connecté' : 'en_attente_QR',
@@ -71,21 +83,26 @@ async function startBot() {
             if (!botReady)
                 return res.status(503).json({ error: 'Bot non connecté — voir logs Render pour QR' });
 
+            // Formatage du numéro (Bénin +229)
             let num = phone.replace(/\D/g, '');
             if (!num.startsWith('229') && num.length === 8) num = '229' + num;
             const chatId = num + '@c.us';
 
-            const isRegistered = await client.isRegisteredUser(chatId);
-            if (!isRegistered)
-                return res.status(404).json({ error: 'Numéro absent de WhatsApp' });
-
+            // ⚠️  isRegisteredUser() supprimé : incompatible avec le système LID
+            // de WhatsApp. On envoie directement et on gère l'erreur si besoin.
             await client.sendMessage(chatId, message);
+
             if (pdfBase64 && pdfName)
                 await client.sendMessage(chatId, new MessageMedia('application/pdf', pdfBase64, pdfName));
 
             res.json({ success: true, phone: num });
         } catch (err) {
             console.error('Erreur envoi:', err.message);
+
+            // Erreur LID résiduelle ou numéro inexistant
+            if (err.message.includes('LID') || err.message.includes('not found'))
+                return res.status(404).json({ error: 'Numéro introuvable sur WhatsApp' });
+
             res.status(500).json({ error: err.message });
         }
     });
