@@ -94,9 +94,11 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         if (!botReady || !sock)
             return res.status(503).json({ error: 'Bot non connecté — voir logs Render pour QR' });
 
-        // Formatage numéro Bénin (+229)
+        // Formatage numéro Bénin (ancien 8 chiffres ou nouveau 10 chiffres avec 01)
         let num = phone.replace(/\D/g, '');
-        if (!num.startsWith('229') && num.length === 8) num = '229' + num;
+        if (num.startsWith('229')) num = num.slice(3);          // retirer 229 si présent
+        if (num.length === 8)  num = '229' + num;               // ancien format
+        if (num.length === 10 && num.startsWith('01')) num = '229' + num; // nouveau format
         const jid = num + '@s.whatsapp.net';   // format Baileys (pas @c.us)
 
         // Envoi du message texte
