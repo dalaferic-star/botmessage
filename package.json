@@ -1,22 +1,20 @@
 {
   "name": "bankrdv-whatsapp-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "commonjs",
-  "description": "Bot WhatsApp BankRDV — Render.com",
+  "description": "Bot WhatsApp BankRDV — Baileys (sans navigateur)",
   "main": "index.js",
   "engines": {
     "node": ">=18.0.0"
   },
   "scripts": {
-    "start": "node index.js",
-    "build": "npm install --production"
+    "start": "node index.js"
   },
   "dependencies": {
-    "@sparticuz/chromium": "^131.0.1",
+    "@whiskeysockets/baileys": "^6.7.9",
     "cors": "^2.8.5",
     "express": "^4.18.2",
-    "puppeteer-core": "^22.0.0",
-    "qrcode-terminal": "^0.12.0",
-    "whatsapp-web.js": "github:pedroslopez/whatsapp-web.js#main"
+    "pino": "^9.0.0",
+    "qrcode-terminal": "^0.12.0"
   }
 }
