@@ -89,20 +89,29 @@ app.get('/health', (req, res) => res.json({
 app.post('/api/send-message', checkSecret, async (req, res) => {
     try {
         const { phone, message, pdfBase64, pdfName } = req.body;
-        if (!phone || !message)
-            return res.status(400).json({ error: 'phone et message requis' });
+        if (!phone)
+            return res.status(400).json({ error: 'phone requis' });
+        if (!message && !pdfBase64)
+            return res.status(400).json({ error: 'message ou pdfBase64 requis' });
         if (!botReady || !sock)
             return res.status(503).json({ error: 'Bot non connecté — voir logs Render pour QR' });
 
-        // Formatage numéro Bénin (ancien 8 chiffres ou nouveau 10 chiffres avec 01)
+        // Formatage numéro Bénin
+        // WhatsApp Bénin utilise encore l'ANCIEN format 8 chiffres (sans le 01)
+        // +229 01 97000000 → on retire le 01 → +229 97000000
         let num = phone.replace(/\D/g, '');
-        if (num.startsWith('229')) num = num.slice(3);          // retirer 229 si présent
-        if (num.length === 8)  num = '229' + num;               // ancien format
-        if (num.length === 10 && num.startsWith('01')) num = '229' + num; // nouveau format
+        if (num.startsWith('229')) num = num.slice(3);          // retirer indicatif 229
+        if (num.startsWith('01') && num.length === 10) num = num.slice(2); // retirer 01
+        if (num.length !== 8) {
+            console.warn('Numéro inattendu après normalisation:', num);
+        }
+        num = '229' + num;                                       // ajouter indicatif
         const jid = num + '@s.whatsapp.net';   // format Baileys (pas @c.us)
 
-        // Envoi du message texte
-        await sock.sendMessage(jid, { text: message });
+        // Envoi du message texte (seulement si non vide)
+        if (message && message.trim()) {
+            await sock.sendMessage(jid, { text: message });
+        }
 
         // Envoi du PDF si fourni
         if (pdfBase64 && pdfName) {
