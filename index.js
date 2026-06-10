@@ -18,6 +18,9 @@ const PORT      = process.env.PORT || 3001;
 const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || '';
 const AUTH_DIR  = path.join(__dirname, 'auth_info');
 
+const crypto = require('crypto');
+const WEBHOOK_URL = process.env.WHATSAPP_WEBHOOK_URL || '';
+
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
@@ -79,6 +82,52 @@ async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 }
 
+async function sendWebhook(payload) {
+
+    if (!WEBHOOK_URL) {
+        console.warn('⚠️ WHATSAPP_WEBHOOK_URL non configuré');
+        return;
+    }
+
+    try {
+
+        const body = JSON.stringify(payload);
+
+        const signature = crypto
+            .createHmac(
+                'sha256',
+                BOT_SECRET
+            )
+            .update(body)
+            .digest('hex');
+
+        const response = await fetch(
+            WEBHOOK_URL,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Signature': signature
+                },
+                body
+            }
+        );
+
+        if (!response.ok) {
+            console.error(
+                `❌ Webhook HTTP ${response.status}`
+            );
+        }
+
+    } catch (err) {
+
+        console.error(
+            '❌ Erreur webhook:',
+            err.message
+        );
+    }
+}
+
 // ── Routes Express ─────────────────────────────────────────────────────────
 app.get('/health', (req, res) => res.json({
     status   : 'ok',
@@ -87,48 +136,126 @@ app.get('/health', (req, res) => res.json({
 }));
 
 app.post('/api/send-message', checkSecret, async (req, res) => {
+
+    let provider_ref = null;
+
     try {
-        const { phone, message, pdfBase64, pdfName } = req.body;
-        if (!phone)
-            return res.status(400).json({ error: 'phone requis' });
-        if (!message && !pdfBase64)
-            return res.status(400).json({ error: 'message ou pdfBase64 requis' });
-        if (!botReady || !sock)
-            return res.status(503).json({ error: 'Bot non connecté — voir logs Render pour QR' });
 
-        // Formatage numéro Bénin
-        // WhatsApp Bénin utilise encore l'ANCIEN format 8 chiffres (sans le 01)
-        // +229 01 97000000 → on retire le 01 → +229 97000000
-        let num = phone.replace(/\D/g, '');
-        if (num.startsWith('229')) num = num.slice(3);          // retirer indicatif 229
-        if (num.startsWith('01') && num.length === 10) num = num.slice(2); // retirer 01
-        if (num.length !== 8) {
-            console.warn('Numéro inattendu après normalisation:', num);
-        }
-        num = '229' + num;                                       // ajouter indicatif
-        const jid = num + '@s.whatsapp.net';   // format Baileys (pas @c.us)
+        const {
+            provider_ref: ref,
+            phone,
+            message,
+            pdfBase64,
+            pdfName
+        } = req.body;
 
-        // Envoi du message texte (seulement si non vide)
-        if (message && message.trim()) {
-            await sock.sendMessage(jid, { text: message });
-        }
+        provider_ref = ref;
 
-        // Envoi du PDF si fourni
-        if (pdfBase64 && pdfName) {
-            const buffer = Buffer.from(pdfBase64, 'base64');
-            await sock.sendMessage(jid, {
-                document : buffer,
-                mimetype : 'application/pdf',
-                fileName : pdfName
+        if (!phone) {
+            return res.status(400).json({
+                error: 'phone requis'
             });
         }
 
-        console.log(`✅ Message envoyé à +${num}`);
-        res.json({ success: true, phone: num });
+        if (!message && !pdfBase64) {
+            return res.status(400).json({
+                error: 'message ou pdfBase64 requis'
+            });
+        }
+
+        if (!botReady || !sock) {
+            return res.status(503).json({
+                error: 'Bot non connecté'
+            });
+        }
+
+        let num = phone.replace(/\D/g, '');
+
+        if (num.startsWith('229')) {
+            num = num.slice(3);
+        }
+
+        if (
+            num.startsWith('01')
+            && num.length === 10
+        ) {
+            num = num.slice(2);
+        }
+
+        num = '229' + num;
+
+        const jid =
+            num + '@s.whatsapp.net';
+
+        if (
+            message &&
+            message.trim()
+        ) {
+
+            await sock.sendMessage(
+                jid,
+                {
+                    text: message
+                }
+            );
+        }
+
+        if (
+            pdfBase64 &&
+            pdfName
+        ) {
+
+            const buffer = Buffer.from(
+                pdfBase64,
+                'base64'
+            );
+
+            await sock.sendMessage(
+                jid,
+                {
+                    document: buffer,
+                    mimetype: 'application/pdf',
+                    fileName: pdfName
+                }
+            );
+        }
+
+        console.log(
+            `✅ Message envoyé à +${num}`
+        );
+
+        if (provider_ref) {
+
+            await sendWebhook({
+                provider_ref,
+                status: 'sent'
+            });
+        }
+
+        return res.json({
+            success: true,
+            phone: num
+        });
 
     } catch (err) {
-        console.error('Erreur envoi:', err.message);
-        res.status(500).json({ error: err.message });
+
+        console.error(
+            '❌ Erreur envoi:',
+            err.message
+        );
+
+        if (provider_ref) {
+
+            await sendWebhook({
+                provider_ref,
+                status: 'failed',
+                error: err.message
+            });
+        }
+
+        return res.status(500).json({
+            error: err.message
+        });
     }
 });
 
