@@ -88,51 +88,7 @@ async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 }
 
-async function sendWebhook(payload) {
 
-    if (!WEBHOOK_URL) {
-        console.warn('⚠️ WHATSAPP_WEBHOOK_URL non configuré');
-        return;
-    }
-
-    try {
-
-        const body = JSON.stringify(payload);
-
-        const signature = crypto
-            .createHmac(
-                'sha256',
-                BOT_SECRET
-            )
-            .update(body)
-            .digest('hex');
-
-        const response = await fetch(
-            WEBHOOK_URL,
-            {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Signature': signature
-                },
-                body
-            }
-        );
-
-        if (!response.ok) {
-            console.error(
-                `❌ Webhook HTTP ${response.status}`
-            );
-        }
-
-    } catch (err) {
-
-        console.error(
-            '❌ Erreur webhook:',
-            err.message
-        );
-    }
-}
 
 // ── Routes Express ─────────────────────────────────────────────────────────
 app.get('/health', (req, res) => res.json({
