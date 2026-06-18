@@ -199,7 +199,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         // 5. Ajouter le préfixe +229
         num = '+229' + num;
 
-        const jid = num + '@s.whatsapp.net';
+        const jid = `${num}@s.whatsapp.net`;
 
         if (
             message &&
@@ -235,7 +235,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         }
 
         console.log(
-            `✅ Message envoyé à +${num}`
+            `✅ Message envoyé à ${num}`
         );
 
         if (provider_ref) {
