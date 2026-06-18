@@ -175,20 +175,31 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             });
         }
 
-        let num = phone.replace(/\D/g, '');
+        // NORMALISATION POUR LE BÉNIN
+        let num = phone.trim();
 
+        // 1. Supprimer tous les caractères non numériques
+        num = num.replace(/\D/g, '');
+
+        // 2. Si le numéro commence par 229, enlever le préfixe
         if (num.startsWith('229')) {
-            num = num.slice(3);
+            num = num.substring(3);
         }
 
-        if (
-            num.startsWith('01')
-            && num.length === 10
-        ) {
-            num = num.slice(2);
+        // 3. Si le numéro commence par 0, enlever le 0
+        if (num.startsWith('0')) {
+            num = num.substring(1);
         }
 
-        num = '229' + num;
+        // 4. Si le numéro commence par 1 et a plus de 8 chiffres, enlever le 1
+        if (num.startsWith('1') && num.length > 8) {
+            num = num.substring(1);
+        }
+
+        // 5. Ajouter le préfixe +229
+        num = '+229' + num;
+
+        const jid = num + '@s.whatsapp.net';
 
         const jid =
             num + '@s.whatsapp.net';
