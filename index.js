@@ -135,6 +135,18 @@ app.get('/health', (req, res) => res.json({
     uptime   : Math.floor(process.uptime()) + 's'
 }));
 
+const result = await sock.sendMessage(
+    jid,
+    {
+        text: message
+    }
+);
+
+console.log(
+    'SEND RESULT =',
+    JSON.stringify(result, null, 2)
+);
+
 app.post('/api/send-message', checkSecret, async (req, res) => {
 
     let provider_ref = null;
@@ -192,12 +204,17 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             message.trim()
         ) {
 
-            await sock.sendMessage(
-                jid,
-                {
-                    text: message
-                }
-            );
+           const result = await sock.sendMessage(
+    jid,
+    {
+        text: message
+    }
+);
+
+console.log(
+    'SEND RESULT =',
+    JSON.stringify(result, null, 2)
+);
         }
 
         if (
@@ -239,13 +256,16 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
     } catch (err) {
 
-        console.error(
-            '❌ Erreur envoi:',
-            err.message
-        );
+        console.error('❌ Erreur envoi complète :');
+
+        console.error({
+            message: err.message,
+            stack: err.stack,
+            data: err.data,
+            output: err.output
+        });
 
         if (provider_ref) {
-
             await sendWebhook({
                 provider_ref,
                 status: 'failed',
