@@ -201,9 +201,6 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         const jid = num + '@s.whatsapp.net';
 
-        const jid =
-            num + '@s.whatsapp.net';
-
         if (
             message &&
             message.trim()
