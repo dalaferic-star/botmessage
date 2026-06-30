@@ -14,7 +14,7 @@ const path        = require('path');
 const fs          = require('fs');
 
 const app       = express();
-const PORT      = process.env.PORT || 3001;
+const PORT      = process.env.PORT || 3000;
 const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || '';
 const AUTH_DIR  = path.join(__dirname, 'auth_info');
 
@@ -57,9 +57,15 @@ async function connectToWhatsApp() {
 
     // QR code — affiché dans les logs Render à scanner
     sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
-        if (qr) {
-            console.log('\n══ SCANNEZ CE QR CODE AVEC VOTRE WHATSAPP ══');
-            qrcode.generate(qr, { small: true });
+       if (qr) {
+            const qrUrl =
+                'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
+                encodeURIComponent(qr);
+
+            console.log('\n══════════════════════════════════════');
+            console.log('📱 OUVREZ CETTE URL POUR SCANNER LE QR');
+            console.log(qrUrl);
+            console.log('══════════════════════════════════════\n');
         }
         if (connection === 'open') {
             botReady = true;
@@ -129,23 +135,13 @@ async function sendWebhook(payload) {
 }
 
 // ── Routes Express ─────────────────────────────────────────────────────────
+app.get('/', (req, res) => res.send('Bot WhatsApp est en cours d\'exécution.'));
+
 app.get('/health', (req, res) => res.json({
     status   : 'ok',
     whatsapp : botReady ? 'connecté' : 'en_attente_QR',
     uptime   : Math.floor(process.uptime()) + 's'
 }));
-
-const result = await sock.sendMessage(
-    jid,
-    {
-        text: message
-    }
-);
-
-console.log(
-    'SEND RESULT =',
-    JSON.stringify(result, null, 2)
-);
 
 app.post('/api/send-message', checkSecret, async (req, res) => {
 
@@ -205,16 +201,16 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         ) {
 
            const result = await sock.sendMessage(
-    jid,
-    {
-        text: message
-    }
-);
+            jid,
+            {
+                text: message
+            }
+        );
 
-console.log(
-    'SEND RESULT =',
-    JSON.stringify(result, null, 2)
-);
+        console.log(
+            'SEND RESULT =',
+            JSON.stringify(result, null, 2)
+        );
         }
 
         if (
