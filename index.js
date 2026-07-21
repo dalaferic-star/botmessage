@@ -184,21 +184,46 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         let num = phone.replace(/\D/g, '');
 
-        if (num.startsWith('229')) {
-            num = num.slice(3);
-        }
-
-        if (
-            num.startsWith('01')
-            && num.length === 10
-        ) {
+        if (num.startsWith('00')) {
             num = num.slice(2);
         }
 
-        num = '229' + num;
+        if (!num.startsWith('229') && num.length === 10 && num.startsWith('01')) {
+            num = '229' + num;
+        } else if (!num.startsWith('229') && num.length === 8) {
+            num = '22901' + num;
+        } else if (!num.startsWith('229')) {
+            num = '229' + num;
+        }
 
-        const jid =
-            num + '@s.whatsapp.net';
+        let jid = num + '@s.whatsapp.net';
+        let validJidFound = false;
+
+        try {
+            const [onWa] = await sock.onWhatsApp(num);
+            if (onWa && onWa.exists && onWa.jid) {
+                jid = onWa.jid;
+                validJidFound = true;
+            } else if (num.startsWith('22901') && num.length === 13) {
+                const altNum = '229' + num.slice(5);
+                const [altOnWa] = await sock.onWhatsApp(altNum);
+                if (altOnWa && altOnWa.exists && altOnWa.jid) {
+                    jid = altOnWa.jid;
+                    validJidFound = true;
+                }
+            } else if (num.startsWith('229') && num.length === 11) {
+                const altNum = '22901' + num.slice(3);
+                const [altOnWa] = await sock.onWhatsApp(altNum);
+                if (altOnWa && altOnWa.exists && altOnWa.jid) {
+                    jid = altOnWa.jid;
+                    validJidFound = true;
+                }
+            }
+        } catch (e) {
+            console.warn(`⚠️ Erreur vérification onWhatsApp pour ${num}:`, e.message);
+        }
+
+        console.log(`📱 Destinataire WhatsApp validé : ${jid} (Compte trouvé : ${validJidFound})`);
 
         if (
             message &&
