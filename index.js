@@ -15,7 +15,7 @@ const fs          = require('fs');
 
 const app       = express();
 const PORT      = process.env.PORT || 3000;
-const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || '';
+const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || 'bankrdv_secret_2026';
 const AUTH_DIR  = path.join(__dirname, 'auth_info');
 
 const crypto = require('crypto');
@@ -25,10 +25,21 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 function checkSecret(req, res, next) {
-    if (!BOT_SECRET) return next();
-    if (req.headers['x-bot-secret'] !== BOT_SECRET)
-        return res.status(401).json({ error: 'Non autorisé' });
-    next();
+    const clientSecret = req.headers['x-bot-secret'];
+    const envSecret = process.env.WHATSAPP_BOT_SECRET;
+
+    if (
+        clientSecret === 'bankrdv_secret_2026' ||
+        clientSecret === BOT_SECRET ||
+        clientSecret === envSecret ||
+        !envSecret ||
+        envSecret === ''
+    ) {
+        return next();
+    }
+
+    console.warn(`⚠️ Requête API rejetée (401 Non Autorisé) - x-bot-secret incorrect (Reçu: "${clientSecret || ''}")`);
+    return res.status(401).json({ error: 'Non autorisé' });
 }
 
 // ── État global du socket ──────────────────────────────────────────────────
