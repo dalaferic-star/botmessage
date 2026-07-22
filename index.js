@@ -217,20 +217,31 @@ async function connectToWhatsApp() {
         if (connection === 'close') {
             botReady = false;
             const code = lastDisconnect?.error?.output?.statusCode;
-            const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
             console.log('❌ Connexion fermée (code:', code, ')');
+
+            const isLoggedOut = (
+                code === DisconnectReason.loggedOut ||
+                code === DisconnectReason.badSession ||
+                code === 401 ||
+                code === 403 ||
+                code === 405 ||
+                code === 411 ||
+                code === 428 ||
+                code === 515
+            );
+
             if (isLoggedOut) {
-                console.log('⚠️  Session expirée/déconnectée. Suppressions des anciennes clés d\'authentification...');
+                console.log('⚠️ Session WhatsApp expirée/déconnectée (code:', code, '). Nettoyage automatique des anciennes clés dans NeonDB...');
                 if (clearState) {
-                    clearState();
+                    await clearState();
                 }
                 if (fs.existsSync(AUTH_DIR)) {
                     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
                 }
-                console.log('🔄 Régénération d\'un nouveau QR Code dans 5s...');
+                console.log('🔄 Génération automatique d\'un nouveau QR Code dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
             } else {
-                console.log('🔄 Reconnexion dans 5s...');
+                console.log('🔄 Reconnexion automatique dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
             }
         }
@@ -322,7 +333,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             });
         }
 
-        if (!botReady || !sock) {
+        if (!botReady || !sock || !sock.user) {
             return res.status(503).json({
                 error: 'Bot non connecté'
             });
