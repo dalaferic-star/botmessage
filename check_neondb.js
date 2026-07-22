@@ -1,18 +1,34 @@
 // Script de vérification de la table whatsapp_sessions dans NeonDB
 const { Pool } = require('pg');
 
-const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL || process.argv[2];
+function getPgConfig() {
+    const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL || process.argv[2];
+    if (dbUrl) {
+        return { connectionString: dbUrl, ssl: { rejectUnauthorized: false } };
+    }
 
-if (!dbUrl) {
-    console.error('❌ Veuillez fournir l\'URL NeonDB via DATABASE_URL ou en paramètre :');
+    const host = process.env.PGHOST || process.env.DB_HOST || process.env.NEON_HOST;
+    const user = process.env.PGUSER || process.env.DB_USER || process.env.DB_USERNAME || process.env.NEON_USER;
+    const password = process.env.PGPASSWORD || process.env.DB_PASSWORD || process.env.NEON_PASSWORD;
+    const database = process.env.PGDATABASE || process.env.DB_DATABASE || process.env.DB_NAME || process.env.NEON_DATABASE;
+    const port = parseInt(process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
+
+    if (host && user && database) {
+        return { host, user, password, database, port, ssl: { rejectUnauthorized: false } };
+    }
+
+    return null;
+}
+
+const pgConfig = getPgConfig();
+
+if (!pgConfig) {
+    console.error('❌ Veuillez fournir l\'URL NeonDB via DATABASE_URL, les clés séparées (PGHOST, PGUSER...) ou en paramètre :');
     console.error('   node check_neondb.js "postgres://user:password@ep-xyz.neon.tech/neondb?sslmode=require"\n');
     process.exit(1);
 }
 
-const pool = new Pool({
-    connectionString: dbUrl,
-    ssl: { rejectUnauthorized: false }
-});
+const pool = new Pool(pgConfig);
 
 async function checkDatabase() {
     console.log('🔍 Connexion à NeonDB...');

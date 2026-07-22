@@ -44,12 +44,36 @@ function checkSecret(req, res, next) {
     return res.status(401).json({ error: 'Non autorisé' });
 }
 
+// Helper pour obtenir la configuration PostgreSQL (URL ou clés séparées PGHOST, PGUSER...)
+function getPgConfig() {
+    const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
+    if (dbUrl) {
+        return { connectionString: dbUrl, ssl: { rejectUnauthorized: false } };
+    }
+
+    const host = process.env.PGHOST || process.env.DB_HOST || process.env.NEON_HOST;
+    const user = process.env.PGUSER || process.env.DB_USER || process.env.DB_USERNAME || process.env.NEON_USER;
+    const password = process.env.PGPASSWORD || process.env.DB_PASSWORD || process.env.NEON_PASSWORD;
+    const database = process.env.PGDATABASE || process.env.DB_DATABASE || process.env.DB_NAME || process.env.NEON_DATABASE;
+    const port = parseInt(process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
+
+    if (host && user && database) {
+        return {
+            host,
+            user,
+            password,
+            database,
+            port,
+            ssl: { rejectUnauthorized: false }
+        };
+    }
+
+    return null;
+}
+
 // ── Adaptateur PostgreSQL / NeonDB pour Baileys (Permanence totale de Session) ──
-async function usePgAuthState(connectionString, sessionId = 'bankrdv_whatsapp') {
-    const pool = new Pool({
-        connectionString,
-        ssl: { rejectUnauthorized: false }
-    });
+async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
+    const pool = new Pool(typeof pgConfig === 'string' ? { connectionString: pgConfig, ssl: { rejectUnauthorized: false } } : pgConfig);
 
     // Création automatique de la table dans NeonDB si absente
     await pool.query(`
@@ -155,12 +179,12 @@ let botReady  = false;
 
 // ── Connexion / reconnexion ────────────────────────────────────────────────
 async function connectToWhatsApp() {
-    const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
+    const pgConfig = getPgConfig();
     let authState;
 
-    if (dbUrl) {
+    if (pgConfig) {
         console.log('🗄️ Stockage permanent de session WhatsApp activé sur NeonDB (PostgreSQL)');
-        authState = await usePgAuthState(dbUrl, 'bankrdv_whatsapp');
+        authState = await usePgAuthState(pgConfig, 'bankrdv_whatsapp');
     } else {
         console.log('📁 Stockage local de session (auth_info)');
         if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
