@@ -238,6 +238,7 @@ async function sendMessageWithQueue(jid, content, options = {}) {
 
                 console.log(`📤 Transmission WhatsApp à ${jid}`);
                 const result = await sock.sendMessage(jid, content, options);
+                console.log(`📡 RÉPONSE BRUTE META Transmission =`, JSON.stringify(result, null, 2));
                 console.log(`✅ Message acheminé à ${jid}`);
                 resolve(result);
             } catch (error) {
@@ -441,11 +442,15 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         // Interroger Meta sur les 2 formats (10 chiffres ARCEP & 8 chiffres historique)
         try {
-            const numbersToCheck = [formatted.num10, formatted.num8];
             console.log(`🔍 Interrogation Meta pour (${formatted.num10}, ${formatted.num8})...`);
-
             const results = await sock.onWhatsApp(formatted.num10, formatted.num8);
-            const found = results ? results.find(r => r && r.exists && r.jid) : null;
+            console.log('📡 RÉPONSE BRUTE META USync =', JSON.stringify(results, null, 2));
+
+            // Préférer d'abord le format 10 chiffres (num10 avec 22901) s'il est actif chez Meta
+            const found10 = results ? results.find(r => r && r.exists && r.jid && r.jid.includes('22901')) : null;
+            const found8  = results ? results.find(r => r && r.exists && r.jid) : null;
+            const found   = found10 || found8;
+
             if (found && found.jid) {
                 jid = found.jid;
                 console.log(`✅ JID Meta actif résolu : ${jid}`);
