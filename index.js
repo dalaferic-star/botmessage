@@ -440,28 +440,27 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         let jid = null;
 
-        // Interroger d'abord le format 10 chiffres ARCEP (22901...), puis le format 8 chiffres en fallback
+        // Interroger en priorité le format 8 chiffres (+229 + 8 chiffres) qui est le format reconnu par Meta au Bénin
         try {
-            console.log(`🔍 Interrogation Meta pour le format 10 chiffres (${formatted.num10})...`);
-            const res10 = await sock.onWhatsApp(formatted.num10);
-            console.log('📡 RÉPONSE BRUTE META (10 chiffres) =', JSON.stringify(res10, null, 2));
+            console.log(`🔍 Interrogation Meta pour le format 8 chiffres (${formatted.num8})...`);
+            const res8 = await sock.onWhatsApp(formatted.num8);
+            console.log('📡 RÉPONSE BRUTE META (8 chiffres) =', JSON.stringify(res8, null, 2));
 
-            if (res10 && res10.length > 0 && res10[0].exists && res10[0].jid) {
-                jid = res10[0].jid;
-                console.log(`✅ JID Meta 10 chiffres résolu : ${jid}`);
+            if (res8 && res8.length > 0 && res8[0].exists && res8[0].jid) {
+                jid = res8[0].jid;
+                console.log(`✅ JID Meta 8 chiffres résolu : ${jid}`);
             } else {
-                console.log(`🔍 Interrogation Meta pour le format 8 chiffres (${formatted.num8})...`);
-                const res8 = await sock.onWhatsApp(formatted.num8);
-                console.log('📡 RÉPONSE BRUTE META (8 chiffres) =', JSON.stringify(res8, null, 2));
-                if (res8 && res8.length > 0 && res8[0].exists && res8[0].jid) {
-                    jid = res8[0].jid;
-                    console.log(`✅ JID Meta 8 chiffres résolu : ${jid}`);
+                console.log(`🔍 Interrogation Meta pour le format 10 chiffres (${formatted.num10})...`);
+                const res10 = await sock.onWhatsApp(formatted.num10);
+                console.log('📡 RÉPONSE BRUTE META (10 chiffres) =', JSON.stringify(res10, null, 2));
+                if (res10 && res10.length > 0 && res10[0].exists && res10[0].jid) {
+                    jid = res10[0].jid;
+                    console.log(`✅ JID Meta 10 chiffres résolu : ${jid}`);
                 }
             }
         } catch (e) {
             console.warn(`⚠️ Erreur vérification Meta:`, e.message);
-            // Fallback direct vers le format 10 chiffres si la vérification échoue
-            jid = `${formatted.num10}@s.whatsapp.net`;
+            jid = `${formatted.num8}@s.whatsapp.net`;
         }
 
         if (!jid) {
