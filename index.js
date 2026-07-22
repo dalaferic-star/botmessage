@@ -505,45 +505,56 @@ app.get('/qr', (req, res) => {
 
 // Route de Réinitialisation Manuelle de Session
 app.get('/reset-session', async (req, res) => {
-    try {
-        console.log('🔄 Réinitialisation manuelle demandée...');
-        botReady = false;
-        currentQrCode = null;
-        if (sock) {
-            try { sock.end(undefined); } catch (e) {}
-        }
-        if (currentClearState) {
-            await currentClearState();
-        }
-        if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        }
-        setTimeout(connectToWhatsApp, 1500);
-        res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta http-equiv="refresh" content="3;url=/qr">
-                <title>Réinitialisation...</title>
-                <style>
-                    body { font-family: sans-serif; text-align: center; padding: 50px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 420px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 16px; border: 1px solid #e2e8f0; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <h2 style="color: #2563eb;">🔄 Session Réinitialisée !</h2>
-                    <p>Nettoyage des clés effectué. Nouvelle empreinte macOS Desktop générée.</p>
-                    <p style="color: #64748b;">Redirection automatique vers le nouveau QR code dans 3 secondes...</p>
-                </div>
-            </body>
-            </html>
-        `);
-    } catch (err) {
-        res.status(500).send('Erreur lors de la réinitialisation: ' + err.message);
+    console.log('🔄 Réinitialisation manuelle demandée...');
+    botReady = false;
+    currentQrCode = null;
+    
+    if (sock) {
+        try { sock.end(undefined); } catch (e) {}
     }
+    
+    try {
+        const pgConfig = getPgConfig();
+        if (pgConfig) {
+            const pool = new Pool(typeof pgConfig === 'string' ? { connectionString: pgConfig, ssl: { rejectUnauthorized: false } } : pgConfig);
+            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', ['bankrdv_whatsapp']);
+            await pool.end();
+            console.log('🗑️ Clés NeonDB supprimées avec succès.');
+        }
+    } catch (e) {
+        console.error('⚠️ Erreur lors de la purge NeonDB:', e.message);
+    }
+
+    if (fs.existsSync(AUTH_DIR)) {
+        try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
+    }
+
+    setTimeout(connectToWhatsApp, 1500);
+
+    return res.send(`
+        <!DOCTYPE html>
+        <html lang="fr">
+        <head>
+            <meta charset="UTF-8">
+            <meta http-equiv="refresh" content="3;url=/qr">
+            <title>Réinitialisation...</title>
+            <style>
+                body { font-family: sans-serif; text-align: center; padding: 50px 20px; background: #f8fafc; color: #0f172a; }
+                .card { max-width: 420px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 16px; border: 1px solid #e2e8f0; }
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <h2 style="color: #2563eb;">🔄 Session Réinitialisée !</h2>
+                <p>Nettoyage des clés effectué dans NeonDB. Nouvelle empreinte macOS Desktop générée.</p>
+                <p style="color: #64748b;">Redirection automatique vers le nouveau QR code dans 3 secondes...</p>
+            </div>
+        </body>
+        </html>
+    `);
 });
+
+app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 app.post('/api/send-message', checkSecret, async (req, res) => {
     let provider_ref = null;
