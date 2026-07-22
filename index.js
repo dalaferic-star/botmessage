@@ -410,7 +410,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         }
 
         console.log(
-            `✅ Message envoyé à +${num}`
+            `✅ Message envoyé à +${num8}`
         );
 
         if (provider_ref) {
