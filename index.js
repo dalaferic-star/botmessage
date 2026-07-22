@@ -352,19 +352,28 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             digits = digits.slice(3);
         }
 
-        if (digits.startsWith('01') && digits.length === 10) {
-            digits = digits.slice(2);
-        } else if (digits.startsWith('0') && digits.length === 9) {
+        if (digits.startsWith('0') && !digits.startsWith('01')) {
             digits = digits.slice(1);
         }
 
-        const num = '229' + digits;
-        const num10 = '22901' + digits;
+        let num8, num10;
+
+        if (digits.startsWith('01') && digits.length === 10) {
+            num10 = '229' + digits;
+            num8  = '229' + digits.slice(2);
+        } else if (digits.length === 8) {
+            num8  = '229' + digits;
+            num10 = '22901' + digits;
+        } else {
+            num10 = '229' + digits;
+            num8  = '229' + digits;
+        }
+
         let jid = num10 + '@s.whatsapp.net';
 
         // Interroger d'abord le format 10 chiffres (ARCEP Bénin 2024), puis 8 chiffres en fallback
         try {
-            const results = await sock.onWhatsApp(num10, num);
+            const results = await sock.onWhatsApp(num10, num8);
             const found = results ? results.find(r => r && r.exists && r.jid) : null;
             if (found && found.jid) {
                 jid = found.jid;
