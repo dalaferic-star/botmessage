@@ -44,7 +44,7 @@ function checkSecret(req, res, next) {
     return res.status(401).json({ error: 'Non autorisé' });
 }
 
-// Helper pour obtenir la configuration PostgreSQL (URL ou clés séparées PGHOST, PGUSER...)
+// ── Configuration PostgreSQL / NeonDB pour la conservation des sessions ───
 function getPgConfig() {
     const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
     if (dbUrl) {
@@ -58,24 +58,15 @@ function getPgConfig() {
     const port = parseInt(process.env.DB_POSTGRESDB_PORT || process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
 
     if (host && user && database) {
-        return {
-            host,
-            user,
-            password,
-            database,
-            port,
-            ssl: { rejectUnauthorized: false }
-        };
+        return { host, user, password, database, port, ssl: { rejectUnauthorized: false } };
     }
 
     return null;
 }
 
-// ── Adaptateur PostgreSQL / NeonDB pour Baileys (In-Memory Write-Through Cache) ──
 async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     const pool = new Pool(typeof pgConfig === 'string' ? { connectionString: pgConfig, ssl: { rejectUnauthorized: false } } : pgConfig);
 
-    // Création automatique de la table dans NeonDB si absente
     await pool.query(`
         CREATE TABLE IF NOT EXISTS whatsapp_sessions (
             session_id VARCHAR(100) NOT NULL,
@@ -86,25 +77,22 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         );
     `);
 
-    // Cache mémoire local pour accès 0ms et cohérence totale des clés Baileys
-    const cache = new Map();
-
-    // Charger toutes les clés existantes au démarrage en 1 seule requête SQL
-    try {
-        const res = await pool.query('SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
-        for (const row of res.rows) {
-            try {
-                const parsed = JSON.parse(row.data, BufferJSON.reviver);
-                cache.set(row.key_id, parsed);
-            } catch (e) {}
+    const readData = async (keyId) => {
+        try {
+            const res = await pool.query(
+                'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                [sessionId, keyId]
+            );
+            if (res.rows.length > 0) {
+                return JSON.parse(res.rows[0].data, BufferJSON.reviver);
+            }
+        } catch (e) {
+            console.error(`⚠️ Erreur lecture NeonDB [${keyId}]:`, e.message);
         }
-        console.log(`📦 ${cache.size} clés de session WhatsApp chargées instantanément depuis NeonDB.`);
-    } catch (e) {
-        console.error('⚠️ Erreur lors du chargement initial depuis NeonDB:', e.message);
-    }
+        return null;
+    };
 
     const writeData = async (keyId, data) => {
-        cache.set(keyId, data);
         try {
             const value = JSON.stringify(data, BufferJSON.replacer);
             await pool.query(
@@ -120,18 +108,17 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     };
 
     const deleteData = async (keyId) => {
-        cache.delete(keyId);
         try {
-            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
+            await pool.query(
+                'DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                [sessionId, keyId]
+            );
         } catch (e) {
             console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
         }
     };
 
-    const creds = cache.get('creds') || initAuthCreds();
-    if (!cache.has('creds')) {
-        cache.set('creds', creds);
-    }
+    const creds = (await readData('creds')) || initAuthCreds();
 
     return {
         state: {
@@ -139,16 +126,17 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    for (const id of ids) {
-                        const keyId = `${type}-${id}`;
-                        let value = cache.get(keyId);
-                        if (type === 'app-state-sync-key' && value) {
-                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                        }
-                        if (value) {
-                            data[id] = value;
-                        }
-                    }
+                    await Promise.all(
+                        ids.map(async (id) => {
+                            let value = await readData(`${type}-${id}`);
+                            if (type === 'app-state-sync-key' && value) {
+                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                            }
+                            if (value) {
+                                data[id] = value;
+                            }
+                        })
+                    );
                     return data;
                 },
                 set: async (data) => {
@@ -170,18 +158,15 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         },
         saveCreds: () => writeData('creds', creds),
         clearState: async () => {
-            cache.clear();
             await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
-            console.log('🗑️ Clés de session réinitialisées dans NeonDB et en mémoire.');
+            console.log('🗑️ Clés de session réinitialisées dans NeonDB.');
         }
     };
 }
 
 // ── État global du socket ──────────────────────────────────────────────────
-let sock              = null;
-let botReady          = false;
-let currentQrCode     = null;
-let currentClearState = null;
+let sock      = null;
+let botReady  = false;
 
 // ── Connexion / reconnexion ────────────────────────────────────────────────
 async function connectToWhatsApp() {
@@ -198,7 +183,6 @@ async function connectToWhatsApp() {
     }
 
     const { state, saveCreds, clearState } = authState;
-    currentClearState                      = clearState;
     const { version }                     = await fetchLatestBaileysVersion();
 
     console.log(`🔌 Connexion WhatsApp (version WA: ${version.join('.')})`);
@@ -214,10 +198,9 @@ async function connectToWhatsApp() {
         markOnlineOnConnect: false
     });
 
-    // QR code — affiché dans les logs Render & sur la route /qr
-    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    // QR code — affiché dans les logs Render à scanner
+    sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
        if (qr) {
-            currentQrCode = qr;
             const qrUrl =
                 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
                 encodeURIComponent(qr);
@@ -225,35 +208,29 @@ async function connectToWhatsApp() {
             console.log('\n══════════════════════════════════════');
             console.log('📱 OUVREZ CETTE URL POUR SCANNER LE QR');
             console.log(qrUrl);
-            console.log('📱 OU ACCÉDEZ À : /qr');
             console.log('══════════════════════════════════════\n');
         }
         if (connection === 'open') {
             botReady = true;
-            currentQrCode = null;
-            console.log('✅ Bot WhatsApp PRÊT et connecté sans risque de déconnexion !');
+            console.log('✅ Bot WhatsApp PRÊT !');
         }
         if (connection === 'close') {
             botReady = false;
             const code = lastDisconnect?.error?.output?.statusCode;
             const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
-            const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
             console.log('❌ Connexion fermée (code:', code, ')');
             if (isLoggedOut) {
-                console.log('⚠️  Session expirée/déconnectée. Suppression des clés d\'authentification...');
-                currentQrCode = null;
+                console.log('⚠️  Session expirée/déconnectée. Suppressions des anciennes clés d\'authentification...');
                 if (clearState) {
-                    await clearState();
+                    clearState();
                 }
                 if (fs.existsSync(AUTH_DIR)) {
                     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
                 }
                 console.log('🔄 Régénération d\'un nouveau QR Code dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
-            } else if (isReplaced) {
-                console.log('⚠️ Connexion remplacée par une nouvelle instance (Code 440). Pas de boucle de reconnexion.');
             } else {
-                console.log('🔄 Reconnexion automatique dans 5s...');
+                console.log('🔄 Reconnexion dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
             }
         }
@@ -309,155 +286,13 @@ async function sendWebhook(payload) {
 }
 
 // ── Routes Express ─────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.send('Bot WhatsApp BankRDV est en cours d\'exécution. Naviguez sur /qr pour scanner le QR code ou /reset-session pour réinitialiser.'));
+app.get('/', (req, res) => res.send('Bot WhatsApp est en cours d\'exécution.'));
 
 app.get('/health', (req, res) => res.json({
     status   : 'ok',
-    whatsapp : botReady ? 'connecté' : (currentQrCode ? 'en_attente_QR' : 'deconnecté'),
+    whatsapp : botReady ? 'connecté' : 'en_attente_QR',
     uptime   : Math.floor(process.uptime()) + 's'
 }));
-
-// Route d'affichage du QR Code en direct
-app.get('/qr', (req, res) => {
-    if (botReady) {
-        return res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.5">
-                <title>WhatsApp Bot - Statut</title>
-                <style>
-                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
-                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
-                    <h2 style="color: #059669; margin: 0 0 10px 0;">Bot WhatsApp Connecté !</h2>
-                    <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le bot est actif et opérationnel. Vos notifications WhatsApp s'envoient normalement.</p>
-                    <a href="/reset-session" class="btn-danger" onclick="return confirm('Voulez-vous vraiment réinitialiser la session WhatsApp ?');">🔄 Réinitialiser la Session & Scanner un Nouveau QR Code</a>
-                </div>
-            </body>
-            </html>
-        `);
-    }
-
-    if (!currentQrCode) {
-        return res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.5">
-                <title>WhatsApp Bot - Attente QR</title>
-                <meta http-equiv="refresh" content="4">
-                <style>
-                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
-                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <div style="font-size: 48px; margin-bottom: 16px;">⏳</div>
-                    <h2 style="color: #2563eb; margin: 0 0 10px 0;">Génération du QR Code...</h2>
-                    <p style="color: #475569; font-size: 15px;">Chargement du QR code en cours. La page va se rafraîchir automatiquement dans quelques secondes.</p>
-                    <a href="/reset-session" class="btn-danger">🔄 Réinitialiser la Session Maintenante</a>
-                </div>
-            </body>
-            </html>
-        `);
-    }
-
-    const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=360x360&data=' + encodeURIComponent(currentQrCode);
-    res.send(`
-        <!DOCTYPE html>
-        <html lang="fr">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.5">
-            <title>Scanner QR Code WhatsApp</title>
-            <style>
-                body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 30px 16px; background: #f8fafc; color: #0f172a; }
-                .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 24px; border-radius: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; }
-                .qr-box { margin: 20px auto; padding: 16px; background: #ffffff; border: 2px dashed #2563eb; border-radius: 16px; display: inline-block; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h1 style="font-size: 22px; font-weight: 800; margin: 0 0 8px 0; color: #0f172a;">📱 Scanner le QR Code WhatsApp</h1>
-                <p style="color: #475569; font-size: 14px; margin-bottom: 16px; line-height: 1.4;">
-                    1. Ouvrez <b>WhatsApp Business</b> sur votre téléphone<br>
-                    2. Allez dans <b>Appareils connectés</b> > <b>Connecter un appareil</b><br>
-                    3. Scannez le QR Code ci-dessous :
-                </p>
-                <div class="qr-box">
-                    <img src="${qrUrl}" alt="QR Code WhatsApp" width="320" height="320" style="display:block;" />
-                </div>
-                <p style="color: #059669; font-size: 13px; font-weight: 700; margin-top: 10px;">
-                    ⚡ Connexion automatique dès le scan terminé.
-                </p>
-                <script>
-                    setInterval(async () => {
-                        try {
-                            const res = await fetch('/health');
-                            const data = await res.json();
-                            if (data.whatsapp === 'connecté') {
-                                location.reload();
-                            }
-                        } catch(e) {}
-                    }, 3000);
-                </script>
-            </div>
-        </body>
-        </html>
-    `);
-});
-
-// Route de Réinitialisation Manuelle de Session
-app.get('/reset-session', async (req, res) => {
-    try {
-        console.log('🔄 Réinitialisation manuelle demandée...');
-        botReady = false;
-        currentQrCode = null;
-        if (sock) {
-            try { sock.end(undefined); } catch (e) {}
-        }
-        if (currentClearState) {
-            await currentClearState();
-        }
-        if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        }
-        setTimeout(connectToWhatsApp, 1500);
-        res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta http-equiv="refresh" content="3;url=/qr">
-                <title>Réinitialisation...</title>
-                <style>
-                    body { font-family: sans-serif; text-align: center; padding: 50px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 420px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 16px; border: 1px solid #e2e8f0; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <h2 style="color: #2563eb;">🔄 Session Réinitialisée !</h2>
-                    <p>Nettoyage des anciennes clés dans NeonDB terminé.</p>
-                    <p style="color: #64748b;">Redirection automatique vers le nouveau QR code dans 3 secondes...</p>
-                </div>
-            </body>
-            </html>
-        `);
-    } catch (err) {
-        res.status(500).send('Erreur lors de la réinitialisation: ' + err.message);
-    }
-});
 
 app.post('/api/send-message', checkSecret, async (req, res) => {
 
@@ -507,25 +342,20 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             digits = digits.slice(1);
         }
 
-        const num8 = '229' + digits;
-        const num10 = '22901' + digits;
-        let jid = num8 + '@s.whatsapp.net';
+        const num = '229' + digits;
+        let jid = num + '@s.whatsapp.net';
 
-        // Vérifier les 2 formats (avec et sans 01) auprès des serveurs WhatsApp Meta
+        // Check Baileys onWhatsApp as fallback if available
         try {
-            const results = await sock.onWhatsApp(num8, num10);
-            const found = results ? results.find(r => r && r.exists && r.jid) : null;
-            if (found) {
-                jid = found.jid;
-                console.log(`✅ Compte WhatsApp actif trouvé : ${jid}`);
-            } else {
-                console.warn(`⚠️ Aucun JID WhatsApp trouvé via onWhatsApp pour ${num8} / ${num10}, envoi par défaut vers ${jid}`);
+            const [onWa] = await sock.onWhatsApp(num);
+            if (onWa && onWa.exists && onWa.jid) {
+                jid = onWa.jid;
             }
         } catch (e) {
-            console.warn(`⚠️ Erreur lors de la vérification onWhatsApp pour ${num8}:`, e.message);
+            console.warn(`⚠️ Error checking onWhatsApp for ${num}:`, e.message);
         }
 
-        console.log(`📱 Destinataire WhatsApp : ${phone} -> JID résolu: ${jid}`);
+        console.log(`📱 Destinataire WhatsApp (+229 sans 01) : ${num} -> JID: ${jid}`);
 
         if (
             message &&
@@ -566,7 +396,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         }
 
         console.log(
-            `✅ Message envoyé à +${num8}`
+            `✅ Message envoyé à +${num}`
         );
 
         if (provider_ref) {
@@ -579,7 +409,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         return res.json({
             success: true,
-            phone: num8
+            phone: num
         });
 
     } catch (err) {
@@ -607,27 +437,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
     }
 });
 
-// ── Démarrage & Gestion des signaux d'arrêt Render ─────────────────────────
-process.on('SIGTERM', async () => {
-    console.log('🛑 Signal SIGTERM reçu de Render - Fermeture propre de la socket WhatsApp...');
-    if (sock) {
-        try {
-            sock.end(undefined);
-        } catch (e) {}
-    }
-    process.exit(0);
-});
-
-process.on('SIGINT', async () => {
-    console.log('🛑 Signal SIGINT reçu - Fermeture propre de la socket WhatsApp...');
-    if (sock) {
-        try {
-            sock.end(undefined);
-        } catch (e) {}
-    }
-    process.exit(0);
-});
-
+// ── Démarrage ──────────────────────────────────────────────────────────────
 app.listen(PORT, () => console.log(`🚀 BankRDV WhatsApp Bot — port ${PORT}`));
 connectToWhatsApp().catch(e => {
     console.error('Erreur démarrage:', e.message);
