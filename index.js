@@ -227,6 +227,7 @@ async function connectToWhatsApp() {
             botReady = false;
             const code = lastDisconnect?.error?.output?.statusCode;
             const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
+            const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
             console.log('❌ Connexion fermée (code:', code, ')');
             if (isLoggedOut) {
                 console.log('⚠️  Session expirée/déconnectée. Suppression des clés d\'authentification...');
@@ -238,6 +239,8 @@ async function connectToWhatsApp() {
                 }
                 console.log('🔄 Régénération d\'un nouveau QR Code dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
+            } else if (isReplaced) {
+                console.log('⚠️ Connexion remplacée par une nouvelle instance (Code 440). Pas de boucle de reconnexion.');
             } else {
                 console.log('🔄 Reconnexion automatique dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
