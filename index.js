@@ -71,7 +71,7 @@ function getPgConfig() {
     return null;
 }
 
-// ── Adaptateur PostgreSQL / NeonDB pour Baileys (Permanence totale de Session) ──
+// ── Adaptateur PostgreSQL / NeonDB pour Baileys (In-Memory Write-Through Cache) ──
 async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     const pool = new Pool(typeof pgConfig === 'string' ? { connectionString: pgConfig, ssl: { rejectUnauthorized: false } } : pgConfig);
 
@@ -86,22 +86,25 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         );
     `);
 
-    const readData = async (keyId) => {
-        try {
-            const res = await pool.query(
-                'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
-                [sessionId, keyId]
-            );
-            if (res.rows.length > 0) {
-                return JSON.parse(res.rows[0].data, BufferJSON.reviver);
-            }
-        } catch (e) {
-            console.error(`⚠️ Erreur lecture NeonDB [${keyId}]:`, e.message);
+    // Cache mémoire local pour accès 0ms et cohérence totale des clés Baileys
+    const cache = new Map();
+
+    // Charger toutes les clés existantes au démarrage en 1 seule requête SQL
+    try {
+        const res = await pool.query('SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
+        for (const row of res.rows) {
+            try {
+                const parsed = JSON.parse(row.data, BufferJSON.reviver);
+                cache.set(row.key_id, parsed);
+            } catch (e) {}
         }
-        return null;
-    };
+        console.log(`📦 ${cache.size} clés de session WhatsApp chargées instantanément depuis NeonDB.`);
+    } catch (e) {
+        console.error('⚠️ Erreur lors du chargement initial depuis NeonDB:', e.message);
+    }
 
     const writeData = async (keyId, data) => {
+        cache.set(keyId, data);
         try {
             const value = JSON.stringify(data, BufferJSON.replacer);
             await pool.query(
@@ -117,17 +120,18 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     };
 
     const deleteData = async (keyId) => {
+        cache.delete(keyId);
         try {
-            await pool.query(
-                'DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
-                [sessionId, keyId]
-            );
+            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
         } catch (e) {
             console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
         }
     };
 
-    const creds = (await readData('creds')) || initAuthCreds();
+    const creds = cache.get('creds') || initAuthCreds();
+    if (!cache.has('creds')) {
+        cache.set('creds', creds);
+    }
 
     return {
         state: {
@@ -135,17 +139,16 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    await Promise.all(
-                        ids.map(async (id) => {
-                            let value = await readData(`${type}-${id}`);
-                            if (type === 'app-state-sync-key' && value) {
-                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                            }
-                            if (value) {
-                                data[id] = value;
-                            }
-                        })
-                    );
+                    for (const id of ids) {
+                        const keyId = `${type}-${id}`;
+                        let value = cache.get(keyId);
+                        if (type === 'app-state-sync-key' && value) {
+                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                        }
+                        if (value) {
+                            data[id] = value;
+                        }
+                    }
                     return data;
                 },
                 set: async (data) => {
@@ -167,8 +170,9 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         },
         saveCreds: () => writeData('creds', creds),
         clearState: async () => {
+            cache.clear();
             await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
-            console.log('🗑️ Clés de session réinitialisées dans NeonDB.');
+            console.log('🗑️ Clés de session réinitialisées dans NeonDB et en mémoire.');
         }
     };
 }
