@@ -5,7 +5,8 @@ const {
     fetchLatestBaileysVersion,
     BufferJSON,
     initAuthCreds,
-    proto
+    proto,
+    Browsers
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const express = require('express');
@@ -275,7 +276,7 @@ async function connectToWhatsApp() {
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
-        browser: ['BankRDV', 'Chrome', '120.0'],
+        browser: Browsers.macOS('Desktop'),
         connectTimeoutMs: 60_000,
         retryRequestDelayMs: 2000,
         markOnlineOnConnect: true,
