@@ -51,11 +51,11 @@ function getPgConfig() {
         return { connectionString: dbUrl, ssl: { rejectUnauthorized: false } };
     }
 
-    const host = process.env.PGHOST || process.env.DB_HOST || process.env.NEON_HOST;
-    const user = process.env.PGUSER || process.env.DB_USER || process.env.DB_USERNAME || process.env.NEON_USER;
-    const password = process.env.PGPASSWORD || process.env.DB_PASSWORD || process.env.NEON_PASSWORD;
-    const database = process.env.PGDATABASE || process.env.DB_DATABASE || process.env.DB_NAME || process.env.NEON_DATABASE;
-    const port = parseInt(process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
+    const host = process.env.DB_POSTGRESDB_HOST || process.env.PGHOST || process.env.DB_HOST || process.env.NEON_HOST;
+    const user = process.env.DB_POSTGRESDB_USER || process.env.PGUSER || process.env.DB_USER || process.env.DB_USERNAME || process.env.NEON_USER;
+    const password = process.env.DB_POSTGRESDB_PASSWORD || process.env.PGPASSWORD || process.env.DB_PASSWORD || process.env.NEON_PASSWORD;
+    const database = process.env.DB_POSTGRESDB_DATABASE || process.env.PGDATABASE || process.env.DB_DATABASE || process.env.DB_NAME || process.env.NEON_DATABASE;
+    const port = parseInt(process.env.DB_POSTGRESDB_PORT || process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
 
     if (host && user && database) {
         return {
