@@ -64,6 +64,7 @@ function getPgConfig() {
     return null;
 }
 
+// ── Adaptateur PostgreSQL / NeonDB avec Cache Mémoire (In-Memory Write-Through) ──
 async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     const pool = new Pool(typeof pgConfig === 'string' ? { connectionString: pgConfig, ssl: { rejectUnauthorized: false } } : pgConfig);
 
@@ -77,22 +78,23 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         );
     `);
 
-    const readData = async (keyId) => {
-        try {
-            const res = await pool.query(
-                'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
-                [sessionId, keyId]
-            );
-            if (res.rows.length > 0) {
-                return JSON.parse(res.rows[0].data, BufferJSON.reviver);
-            }
-        } catch (e) {
-            console.error(`⚠️ Erreur lecture NeonDB [${keyId}]:`, e.message);
+    const cache = new Map();
+
+    try {
+        const res = await pool.query('SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
+        for (const row of res.rows) {
+            try {
+                const parsed = JSON.parse(row.data, BufferJSON.reviver);
+                cache.set(row.key_id, parsed);
+            } catch (e) {}
         }
-        return null;
-    };
+        console.log(`📦 ${cache.size} clés de session WhatsApp chargées en mémoire depuis NeonDB.`);
+    } catch (e) {
+        console.error('⚠️ Erreur chargement initial NeonDB:', e.message);
+    }
 
     const writeData = async (keyId, data) => {
+        cache.set(keyId, data);
         try {
             const value = JSON.stringify(data, BufferJSON.replacer);
             await pool.query(
@@ -108,17 +110,19 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     };
 
     const deleteData = async (keyId) => {
+        cache.delete(keyId);
         try {
-            await pool.query(
-                'DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
-                [sessionId, keyId]
-            );
+            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
         } catch (e) {
             console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
         }
     };
 
-    const creds = (await readData('creds')) || initAuthCreds();
+    let creds = cache.get('creds');
+    if (!creds) {
+        creds = initAuthCreds();
+        cache.set('creds', creds);
+    }
 
     return {
         state: {
@@ -126,17 +130,16 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    await Promise.all(
-                        ids.map(async (id) => {
-                            let value = await readData(`${type}-${id}`);
-                            if (type === 'app-state-sync-key' && value) {
-                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                            }
-                            if (value) {
-                                data[id] = value;
-                            }
-                        })
-                    );
+                    for (const id of ids) {
+                        const keyId = `${type}-${id}`;
+                        let value = cache.get(keyId);
+                        if (type === 'app-state-sync-key' && value) {
+                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                        }
+                        if (value) {
+                            data[id] = value;
+                        }
+                    }
                     return data;
                 },
                 set: async (data) => {
@@ -158,6 +161,7 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
         },
         saveCreds: () => writeData('creds', creds),
         clearState: async () => {
+            cache.clear();
             await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
             console.log('🗑️ Clés de session réinitialisées dans NeonDB.');
         }
@@ -170,87 +174,40 @@ let botReady = false;
 let messageQueue = [];
 let isProcessingQueue = false;
 
-// ── Fonction pour formater le numéro de téléphone ────────────────────────
+// ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
 function formatPhoneNumber(phone) {
-    // Nettoyer le numéro
     let digits = phone.replace(/\D/g, '');
 
-    console.log(`🔍 Formatage du numéro: ${phone} -> ${digits}`);
-
-    // Si le numéro commence par 00229 (indicatif international Bénin)
     if (digits.startsWith('00229')) {
         digits = digits.slice(5);
-    }
-    // Si le numéro commence par 229 (indicatif Bénin sans le 00)
-    else if (digits.startsWith('229')) {
+    } else if (digits.startsWith('229')) {
         digits = digits.slice(3);
-    }
-    // Si le numéro commence par 0 (format local)
-    else if (digits.startsWith('0')) {
+    } else if (digits.startsWith('0')) {
         digits = digits.slice(1);
     }
 
-    // Pour le Bénin, les numéros font 8 chiffres après l'indicatif
-    // Format: 01XXXXXX ou 9XXXXXXX ou 6XXXXXXX
-    if (digits.length === 8) {
-        // Format international standard: 229XXXXXXXX
-        return {
-            international: `229${digits}`,
-            jid: `229${digits}@s.whatsapp.net`,
-            digits: digits,
-            isValid: true
-        };
+    let num8, num10;
+
+    if (digits.startsWith('01') && digits.length === 10) {
+        num10 = '229' + digits;
+        num8  = '229' + digits.slice(2);
+    } else if (digits.length === 8) {
+        num8  = '229' + digits;
+        num10 = '22901' + digits;
+    } else {
+        num10 = '229' + digits;
+        num8  = '229' + digits;
     }
-    // Si le numéro fait 10 chiffres (avec 01 au début)
-    else if (digits.length === 10 && digits.startsWith('01')) {
-        // Prendre les 8 derniers chiffres
-        const localDigits = digits.slice(2);
-        return {
-            international: `229${localDigits}`,
-            jid: `229${localDigits}@s.whatsapp.net`,
-            digits: localDigits,
-            isValid: true
-        };
-    }
-    // Si le numéro fait déjà 10 chiffres (229XXXXXXXX)
-    else if (digits.length === 10) {
-        return {
-            international: digits,
-            jid: `${digits}@s.whatsapp.net`,
-            digits: digits,
-            isValid: true
-        };
-    }
-    // Si le numéro fait 11 chiffres (229XXXXXXXXX)
-    else if (digits.length === 11) {
-        return {
-            international: digits,
-            jid: `${digits}@s.whatsapp.net`,
-            digits: digits,
-            isValid: true
-        };
-    }
-    // Si le numéro fait 12 chiffres (00229XXXXXXXX)
-    else if (digits.length === 12 && digits.startsWith('229')) {
-        return {
-            international: digits,
-            jid: `${digits}@s.whatsapp.net`,
-            digits: digits,
-            isValid: true
-        };
-    }
-    else {
-        console.warn(`⚠️ Format de numéro non reconnu: ${digits} (longueur: ${digits.length})`);
-        return {
-            international: digits,
-            jid: `${digits}@s.whatsapp.net`,
-            digits: digits,
-            isValid: false
-        };
-    }
+
+    return {
+        num10,
+        num8,
+        digits,
+        isValid: digits.length >= 8
+    };
 }
 
-// ── Fonction pour traiter la file d'attente ──────────────────────────────
+// ── Traitement séquentiel de la file d'attente ───────────────────────────
 async function processMessageQueue() {
     if (isProcessingQueue || messageQueue.length === 0) {
         return;
@@ -263,37 +220,25 @@ async function processMessageQueue() {
         try {
             await task();
         } catch (error) {
-            console.error('❌ Erreur lors du traitement d\'un message en file d\'attente:', error);
+            console.error('❌ Erreur envoi message en file d\'attente:', error);
         }
-        // Petit délai entre les messages pour éviter le rate limiting
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise(resolve => setTimeout(resolve, 800));
     }
 
     isProcessingQueue = false;
 }
 
-// ── Fonction pour envoyer un message avec file d'attente ──────────────────
 async function sendMessageWithQueue(jid, content, options = {}) {
     return new Promise((resolve, reject) => {
         messageQueue.push(async () => {
             try {
-                if (!sock || !botReady) {
+                if (!sock || !botReady || !sock.user) {
                     throw new Error('Bot non connecté');
                 }
 
-                let attempts = 0;
-                while (!sock.user && attempts < 10) {
-                    await new Promise(resolve => setTimeout(resolve, 1000));
-                    attempts++;
-                }
-
-                if (!sock.user) {
-                    throw new Error('Socket non initialisé');
-                }
-
-                console.log(`📤 Envoi du message à ${jid}`);
+                console.log(`📤 Transmission WhatsApp à ${jid}`);
                 const result = await sock.sendMessage(jid, content, options);
-                console.log(`✅ Message envoyé avec succès à ${jid}`);
+                console.log(`✅ Message acheminé à ${jid}`);
                 resolve(result);
             } catch (error) {
                 console.error(`❌ Erreur d'envoi à ${jid}:`, error.message);
@@ -305,7 +250,7 @@ async function sendMessageWithQueue(jid, content, options = {}) {
     });
 }
 
-// ── Connexion / reconnexion ────────────────────────────────────────────────
+// ── Connexion / reconnexion socket WhatsApp ──────────────────────────────
 async function connectToWhatsApp() {
     const pgConfig = getPgConfig();
     let authState;
@@ -334,10 +279,7 @@ async function connectToWhatsApp() {
         retryRequestDelayMs: 2000,
         markOnlineOnConnect: true,
         keepAliveIntervalMs: 30000,
-        syncFullHistory: false,
-        defaultQueryTimeoutMs: 60000,
-        emitOwnEvents: true,
-        generateHighQualityLinkPreview: false
+        syncFullHistory: false
     });
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
@@ -357,26 +299,30 @@ async function connectToWhatsApp() {
             processMessageQueue();
             try {
                 await sock.sendPresenceUpdate('available');
-            } catch (e) { }
+            } catch (e) {}
         }
         if (connection === 'close') {
             botReady = false;
             const code = lastDisconnect?.error?.output?.statusCode;
             console.log('❌ Connexion fermée (code:', code, ')');
 
-            const isLoggedOut = (
+            const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
+            const isExplicitLogout = (
                 code === DisconnectReason.loggedOut ||
                 code === DisconnectReason.badSession ||
                 code === 401 ||
                 code === 403 ||
                 code === 405 ||
-                code === 411 ||
-                code === 428 ||
-                code === 515
+                code === 411
             );
 
-            if (isLoggedOut) {
-                console.log('⚠️ Session WhatsApp expirée/déconnectée (code:', code, '). Nettoyage automatique...');
+            if (isReplaced) {
+                console.log('⚠️ Connexion remplacée par une nouvelle instance Render (Code 440). Pas de reconnexion.');
+                return;
+            }
+
+            if (isExplicitLogout) {
+                console.log('⚠️ Session WhatsApp révoquée (code:', code, '). Nettoyage NeonDB...');
                 if (clearState) {
                     await clearState();
                 }
@@ -397,6 +343,23 @@ async function connectToWhatsApp() {
         console.error('❌ Erreur socket WhatsApp:', error);
     });
 }
+
+// ── Écoute des signaux d'arrêt Render ────────────────────────────────────
+process.on('SIGTERM', () => {
+    console.log('🛑 SIGTERM reçu — fermeture propre du socket WhatsApp...');
+    if (sock) {
+        try { sock.end(undefined); } catch (e) {}
+    }
+    process.exit(0);
+});
+
+process.on('SIGINT', () => {
+    console.log('🛑 SIGINT reçu — fermeture propre du socket WhatsApp...');
+    if (sock) {
+        try { sock.end(undefined); } catch (e) {}
+    }
+    process.exit(0);
+});
 
 async function sendWebhook(payload) {
     if (!WEBHOOK_URL) {
@@ -429,11 +392,11 @@ async function sendWebhook(payload) {
 }
 
 // ── Routes Express ─────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.send('Bot WhatsApp est en cours d\'exécution.'));
+app.get('/', (req, res) => res.send('Bot WhatsApp BankRDV est en cours d\'exécution.'));
 
 app.get('/health', (req, res) => res.json({
     status: 'ok',
-    whatsapp: botReady ? 'connecté' : 'en_attente_QR',
+    whatsapp: (botReady && sock && sock.user) ? 'connecté' : 'en_attente_QR',
     uptime: Math.floor(process.uptime()) + 's',
     queueLength: messageQueue.length
 }));
@@ -453,137 +416,91 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         provider_ref = ref;
 
         if (!phone) {
-            return res.status(400).json({
-                error: 'phone requis'
-            });
+            return res.status(400).json({ error: 'phone requis' });
         }
 
         if (!message && !pdfBase64) {
-            return res.status(400).json({
-                error: 'message ou pdfBase64 requis'
-            });
+            return res.status(400).json({ error: 'message ou pdfBase64 requis' });
         }
 
-        if (!sock) {
-            return res.status(503).json({
-                error: 'Bot non initialisé'
-            });
+        if (!sock || !botReady || !sock.user) {
+            return res.status(503).json({ error: 'Bot WhatsApp non connecté' });
         }
 
-        // Formater le numéro de téléphone
-        const formattedNumber = formatPhoneNumber(phone);
+        // Formater le numéro
+        const formatted = formatPhoneNumber(phone);
 
-        if (!formattedNumber.isValid) {
+        if (!formatted.isValid) {
             return res.status(400).json({
                 error: 'Format de numéro invalide',
-                details: `Le numéro ${phone} n'a pas pu être formaté correctement`
+                details: `Le numéro ${phone} n'est pas valide`
             });
         }
 
-        console.log(`📱 Numéro formaté: ${formattedNumber.international}`);
-        console.log(`📱 JID WhatsApp: ${formattedNumber.jid}`);
+        let jid = null;
 
-        let jid = formattedNumber.jid;
-
-        // Vérifier si le numéro existe sur WhatsApp
+        // Interroger Meta sur les 2 formats (10 chiffres ARCEP & 8 chiffres historique)
         try {
-            if (sock && sock.user) {
-                // Essayer différents formats
-                const numbersToCheck = [
-                    formattedNumber.international,
-                    `229${formattedNumber.digits}`,
-                    formattedNumber.digits
-                ];
+            const numbersToCheck = [formatted.num10, formatted.num8];
+            console.log(`🔍 Interrogation Meta pour (${formatted.num10}, ${formatted.num8})...`);
 
-                console.log(`🔍 Vérification du numéro ${formattedNumber.international} sur WhatsApp...`);
-
-                // Vérifier les différents formats
-                for (const num of numbersToCheck) {
-                    try {
-                        const results = await sock.onWhatsApp(num);
-                        if (results && results.length > 0) {
-                            const found = results.find(r => r && r.exists && r.jid);
-                            if (found && found.jid) {
-                                jid = found.jid;
-                                console.log(`✅ Numéro vérifié sur WhatsApp: ${jid}`);
-                                break;
-                            }
-                        }
-                    } catch (e) {
-                        console.warn(`⚠️ Erreur vérification ${num}:`, e.message);
-                    }
-                }
+            const results = await sock.onWhatsApp(formatted.num10, formatted.num8);
+            const found = results ? results.find(r => r && r.exists && r.jid) : null;
+            if (found && found.jid) {
+                jid = found.jid;
+                console.log(`✅ JID Meta actif résolu : ${jid}`);
             }
         } catch (e) {
-            console.warn(`⚠️ Erreur lors de la vérification WhatsApp:`, e.message);
+            console.warn(`⚠️ Erreur vérification Meta:`, e.message);
         }
 
-        console.log(`📤 Envoi du message à ${jid}`);
+        if (!jid) {
+            console.warn(`⚠️ Aucun compte WhatsApp actif trouvé chez Meta pour ${phone}`);
+            return res.status(404).json({
+                error: 'Compte WhatsApp non trouvé pour ce numéro'
+            });
+        }
 
-        // Envoyer les messages
         const sendPromises = [];
 
         if (message && message.trim()) {
             sendPromises.push(
-                sendMessageWithQueue(
-                    jid,
-                    { text: message.trim() }
-                ).then(result => {
-                    console.log(`✅ Message texte envoyé à ${jid}`);
-                    return result;
-                }).catch(error => {
-                    console.error(`❌ Erreur envoi message texte à ${jid}:`, error);
-                    throw error;
-                })
+                sendMessageWithQueue(jid, { text: message.trim() })
             );
         }
 
         if (pdfBase64 && pdfName) {
             const buffer = Buffer.from(pdfBase64, 'base64');
             sendPromises.push(
-                sendMessageWithQueue(
-                    jid,
-                    {
-                        document: buffer,
-                        mimetype: 'application/pdf',
-                        fileName: pdfName
-                    }
-                ).then(result => {
-                    console.log(`✅ PDF envoyé à ${jid}`);
-                    return result;
-                }).catch(error => {
-                    console.error(`❌ Erreur envoi PDF à ${jid}:`, error);
-                    throw error;
+                sendMessageWithQueue(jid, {
+                    document: buffer,
+                    mimetype: 'application/pdf',
+                    fileName: pdfName
                 })
             );
         }
 
-        // Attendre que tous les messages soient envoyés
         await Promise.all(sendPromises);
 
-        console.log(`✅ Messages envoyés avec succès à ${formattedNumber.international}`);
+        console.log(`✅ Transmission WhatsApp réussie vers ${jid}`);
 
         if (provider_ref) {
             await sendWebhook({
                 provider_ref,
                 status: 'sent',
-                phone: formattedNumber.international
+                phone: formatted.num10
             });
         }
 
         return res.json({
             success: true,
-            phone: formattedNumber.international,
+            phone: formatted.num10,
             jid: jid,
-            message: 'Message envoyé avec succès'
+            message: 'Message transmis à WhatsApp avec succès'
         });
 
     } catch (err) {
-        console.error('❌ Erreur envoi complète :');
-        console.error({
-            message: err.message,
-            stack: err.stack
-        });
+        console.error('❌ Erreur envoi WhatsApp :', err.message);
 
         if (provider_ref) {
             await sendWebhook({
@@ -594,8 +511,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         }
 
         return res.status(500).json({
-            error: err.message,
-            details: err.stack
+            error: err.message
         });
     }
 });
