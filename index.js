@@ -423,7 +423,7 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 
         return res.json({
             success: true,
-            phone: num
+            phone: num8
         });
 
     } catch (err) {
@@ -451,7 +451,27 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
     }
 });
 
-// ── Démarrage ──────────────────────────────────────────────────────────────
+// ── Démarrage & Gestion des signaux d'arrêt Render ─────────────────────────
+process.on('SIGTERM', async () => {
+    console.log('🛑 Signal SIGTERM reçu de Render - Fermeture propre de la socket WhatsApp...');
+    if (sock) {
+        try {
+            sock.end(undefined);
+        } catch (e) {}
+    }
+    process.exit(0);
+});
+
+process.on('SIGINT', async () => {
+    console.log('🛑 Signal SIGINT reçu - Fermeture propre de la socket WhatsApp...');
+    if (sock) {
+        try {
+            sock.end(undefined);
+        } catch (e) {}
+    }
+    process.exit(0);
+});
+
 app.listen(PORT, () => console.log(`🚀 BankRDV WhatsApp Bot — port ${PORT}`));
 connectToWhatsApp().catch(e => {
     console.error('Erreur démarrage:', e.message);
