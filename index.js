@@ -195,11 +195,13 @@ async function connectToWhatsApp() {
         browser: ['BankRDV', 'Chrome', '120.0'],
         connectTimeoutMs: 60_000,
         retryRequestDelayMs: 2000,
-        markOnlineOnConnect: false
+        markOnlineOnConnect: true,
+        keepAliveIntervalMs: 30000,
+        syncFullHistory: false
     });
 
     // QR code — affiché dans les logs Render à scanner
-    sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
        if (qr) {
             const qrUrl =
                 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
@@ -213,6 +215,9 @@ async function connectToWhatsApp() {
         if (connection === 'open') {
             botReady = true;
             console.log('✅ Bot WhatsApp PRÊT !');
+            try {
+                await sock.sendPresenceUpdate('available');
+            } catch (e) {}
         }
         if (connection === 'close') {
             botReady = false;
