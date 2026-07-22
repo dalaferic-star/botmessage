@@ -3,8 +3,9 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    makeInMemoryStore,
-    downloadMediaMessage
+    BufferJSON,
+    initAuthCreds,
+    proto
 } = require('@whiskeysockets/baileys');
 const qrcode      = require('qrcode-terminal');
 const express     = require('express');
@@ -12,6 +13,7 @@ const cors        = require('cors');
 const pino        = require('pino');
 const path        = require('path');
 const fs          = require('fs');
+const { Pool }    = require('pg');
 
 const app       = express();
 const PORT      = process.env.PORT || 3000;
@@ -42,16 +44,131 @@ function checkSecret(req, res, next) {
     return res.status(401).json({ error: 'Non autorisé' });
 }
 
+// ── Adaptateur PostgreSQL / NeonDB pour Baileys (Permanence totale de Session) ──
+async function usePgAuthState(connectionString, sessionId = 'bankrdv_whatsapp') {
+    const pool = new Pool({
+        connectionString,
+        ssl: { rejectUnauthorized: false }
+    });
+
+    // Création automatique de la table dans NeonDB si absente
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+            session_id VARCHAR(100) NOT NULL,
+            key_id VARCHAR(255) NOT NULL,
+            data TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (session_id, key_id)
+        );
+    `);
+
+    const readData = async (keyId) => {
+        try {
+            const res = await pool.query(
+                'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                [sessionId, keyId]
+            );
+            if (res.rows.length > 0) {
+                return JSON.parse(res.rows[0].data, BufferJSON.reviver);
+            }
+        } catch (e) {
+            console.error(`⚠️ Erreur lecture NeonDB [${keyId}]:`, e.message);
+        }
+        return null;
+    };
+
+    const writeData = async (keyId, data) => {
+        try {
+            const value = JSON.stringify(data, BufferJSON.replacer);
+            await pool.query(
+                `INSERT INTO whatsapp_sessions (session_id, key_id, data, updated_at)
+                 VALUES ($1, $2, $3, NOW())
+                 ON CONFLICT (session_id, key_id)
+                 DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+                [sessionId, keyId, value]
+            );
+        } catch (e) {
+            console.error(`⚠️ Erreur écriture NeonDB [${keyId}]:`, e.message);
+        }
+    };
+
+    const deleteData = async (keyId) => {
+        try {
+            await pool.query(
+                'DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                [sessionId, keyId]
+            );
+        } catch (e) {
+            console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
+        }
+    };
+
+    const creds = (await readData('creds')) || initAuthCreds();
+
+    return {
+        state: {
+            creds,
+            keys: {
+                get: async (type, ids) => {
+                    const data = {};
+                    await Promise.all(
+                        ids.map(async (id) => {
+                            let value = await readData(`${type}-${id}`);
+                            if (type === 'app-state-sync-key' && value) {
+                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                            }
+                            if (value) {
+                                data[id] = value;
+                            }
+                        })
+                    );
+                    return data;
+                },
+                set: async (data) => {
+                    const tasks = [];
+                    for (const category in data) {
+                        for (const id in data[category]) {
+                            const value = data[category][id];
+                            const keyId = `${category}-${id}`;
+                            if (value) {
+                                tasks.push(writeData(keyId, value));
+                            } else {
+                                tasks.push(deleteData(keyId));
+                            }
+                        }
+                    }
+                    await Promise.all(tasks);
+                }
+            }
+        },
+        saveCreds: () => writeData('creds', creds),
+        clearState: async () => {
+            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
+            console.log('🗑️ Clés de session réinitialisées dans NeonDB.');
+        }
+    };
+}
+
 // ── État global du socket ──────────────────────────────────────────────────
 let sock      = null;
 let botReady  = false;
 
 // ── Connexion / reconnexion ────────────────────────────────────────────────
 async function connectToWhatsApp() {
-    if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
+    let authState;
 
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version }          = await fetchLatestBaileysVersion();
+    if (dbUrl) {
+        console.log('🗄️ Stockage permanent de session WhatsApp activé sur NeonDB (PostgreSQL)');
+        authState = await usePgAuthState(dbUrl, 'bankrdv_whatsapp');
+    } else {
+        console.log('📁 Stockage local de session (auth_info)');
+        if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+        authState = await useMultiFileAuthState(AUTH_DIR);
+    }
+
+    const { state, saveCreds, clearState } = authState;
+    const { version }                     = await fetchLatestBaileysVersion();
 
     console.log(`🔌 Connexion WhatsApp (version WA: ${version.join('.')})`);
 
@@ -67,7 +184,7 @@ async function connectToWhatsApp() {
     });
 
     // QR code — affiché dans les logs Render à scanner
-    sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
        if (qr) {
             const qrUrl =
                 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
@@ -80,7 +197,7 @@ async function connectToWhatsApp() {
         }
         if (connection === 'open') {
             botReady = true;
-            console.log('✅ Bot WhatsApp PRÊT !');
+            console.log('✅ Bot WhatsApp PRÊT et connecté sans risque de déconnexion !');
         }
         if (connection === 'close') {
             botReady = false;
@@ -88,14 +205,17 @@ async function connectToWhatsApp() {
             const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
             console.log('❌ Connexion fermée (code:', code, ')');
             if (isLoggedOut) {
-                console.log('⚠️  Session expirée/déconnectée. Suppressions des anciennes clés d\'authentification...');
+                console.log('⚠️  Session expirée/déconnectée. Suppression des clés d\'authentification...');
+                if (clearState) {
+                    await clearState();
+                }
                 if (fs.existsSync(AUTH_DIR)) {
                     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
                 }
                 console.log('🔄 Régénération d\'un nouveau QR Code dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
             } else {
-                console.log('🔄 Reconnexion dans 5s...');
+                console.log('🔄 Reconnexion automatique dans 5s...');
                 setTimeout(connectToWhatsApp, 5000);
             }
         }
