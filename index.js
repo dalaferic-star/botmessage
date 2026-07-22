@@ -394,14 +394,156 @@ async function sendWebhook(payload) {
 }
 
 // ── Routes Express ─────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.send('Bot WhatsApp BankRDV est en cours d\'exécution.'));
+app.get('/', (req, res) => res.send('Bot WhatsApp BankRDV est en cours d\'exécution. Rendez-vous sur /qr pour scanner le QR code ou /reset-session pour réinitialiser la session.'));
 
 app.get('/health', (req, res) => res.json({
     status: 'ok',
-    whatsapp: (botReady && sock && sock.user) ? 'connecté' : 'en_attente_QR',
+    whatsapp: (botReady && sock && sock.user) ? 'connecté' : (currentQrCode ? 'en_attente_QR' : 'deconnecté'),
     uptime: Math.floor(process.uptime()) + 's',
     queueLength: messageQueue.length
 }));
+
+// Route d'affichage du QR Code en direct
+app.get('/qr', (req, res) => {
+    if (botReady && sock && sock.user) {
+        return res.send(`
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.5">
+                <title>WhatsApp Bot - Statut</title>
+                <style>
+                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
+                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
+                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
+                    <h2 style="color: #059669; margin: 0 0 10px 0;">Bot WhatsApp Connecté !</h2>
+                    <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le bot est actif et opérationnel sous la signature officielle WhatsApp Web Desktop.</p>
+                    <a href="/reset-session" class="btn-danger" onclick="return confirm('Voulez-vous vraiment réinitialiser la session WhatsApp ?');">🔄 Réinitialiser la Session & Scanner un Nouveau QR Code</a>
+                </div>
+            </body>
+            </html>
+        `);
+    }
+
+    if (!currentQrCode) {
+        return res.send(`
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.5">
+                <title>WhatsApp Bot - Attente QR</title>
+                <meta http-equiv="refresh" content="4">
+                <style>
+                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
+                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
+                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <div style="font-size: 48px; margin-bottom: 16px;">⏳</div>
+                    <h2 style="color: #2563eb; margin: 0 0 10px 0;">Génération du QR Code...</h2>
+                    <p style="color: #475569; font-size: 15px;">Chargement du QR code en cours. La page se rafraîchit automatiquement.</p>
+                    <a href="/reset-session" class="btn-danger">🔄 Forcer la Réinitialisation Maintenant</a>
+                </div>
+            </body>
+            </html>
+        `);
+    }
+
+    const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=360x360&data=' + encodeURIComponent(currentQrCode);
+    res.send(`
+        <!DOCTYPE html>
+        <html lang="fr">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.5">
+            <title>Scanner QR Code WhatsApp</title>
+            <style>
+                body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 30px 16px; background: #f8fafc; color: #0f172a; }
+                .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 24px; border-radius: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; }
+                .qr-box { margin: 20px auto; padding: 16px; background: #ffffff; border: 2px dashed #2563eb; border-radius: 16px; display: inline-block; }
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <h1 style="font-size: 22px; font-weight: 800; margin: 0 0 8px 0; color: #0f172a;">📱 Scanner le QR Code WhatsApp</h1>
+                <p style="color: #475569; font-size: 14px; margin-bottom: 16px; line-height: 1.4;">
+                    1. Ouvrez <b>WhatsApp Business</b> sur votre téléphone<br>
+                    2. Allez dans <b>Appareils connectés</b> > <b>Connecter un appareil</b><br>
+                    3. Scannez le QR Code ci-dessous :
+                </p>
+                <div class="qr-box">
+                    <img src="${qrUrl}" alt="QR Code WhatsApp" width="320" height="320" style="display:block;" />
+                </div>
+                <p style="color: #059669; font-size: 13px; font-weight: 700; margin-top: 10px;">
+                    ⚡ Connexion automatique dès le scan terminé.
+                </p>
+                <script>
+                    setInterval(async () => {
+                        try {
+                            const res = await fetch('/health');
+                            const data = await res.json();
+                            if (data.whatsapp === 'connecté') {
+                                location.reload();
+                            }
+                        } catch(e) {}
+                    }, 3000);
+                </script>
+            </div>
+        </body>
+        </html>
+    `);
+});
+
+// Route de Réinitialisation Manuelle de Session
+app.get('/reset-session', async (req, res) => {
+    try {
+        console.log('🔄 Réinitialisation manuelle demandée...');
+        botReady = false;
+        currentQrCode = null;
+        if (sock) {
+            try { sock.end(undefined); } catch (e) {}
+        }
+        if (currentClearState) {
+            await currentClearState();
+        }
+        if (fs.existsSync(AUTH_DIR)) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        }
+        setTimeout(connectToWhatsApp, 1500);
+        res.send(`
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+                <meta charset="UTF-8">
+                <meta http-equiv="refresh" content="3;url=/qr">
+                <title>Réinitialisation...</title>
+                <style>
+                    body { font-family: sans-serif; text-align: center; padding: 50px 20px; background: #f8fafc; color: #0f172a; }
+                    .card { max-width: 420px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 16px; border: 1px solid #e2e8f0; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <h2 style="color: #2563eb;">🔄 Session Réinitialisée !</h2>
+                    <p>Nettoyage des clés effectué. Nouvelle empreinte macOS Desktop générée.</p>
+                    <p style="color: #64748b;">Redirection automatique vers le nouveau QR code dans 3 secondes...</p>
+                </div>
+            </body>
+            </html>
+        `);
+    } catch (err) {
+        res.status(500).send('Erreur lors de la réinitialisation: ' + err.message);
+    }
+});
 
 app.post('/api/send-message', checkSecret, async (req, res) => {
     let provider_ref = null;
