@@ -351,20 +351,25 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             digits = digits.slice(1);
         }
 
-        const num = '229' + digits;
-        let jid = num + '@s.whatsapp.net';
+        const num8 = '229' + digits;
+        const num10 = '22901' + digits;
+        let jid = num8 + '@s.whatsapp.net';
 
-        // Check Baileys onWhatsApp as fallback if available
+        // Vérifier les 2 formats (avec et sans 01) auprès des serveurs WhatsApp Meta
         try {
-            const [onWa] = await sock.onWhatsApp(num);
-            if (onWa && onWa.exists && onWa.jid) {
-                jid = onWa.jid;
+            const results = await sock.onWhatsApp(num8, num10);
+            const found = results ? results.find(r => r && r.exists && r.jid) : null;
+            if (found) {
+                jid = found.jid;
+                console.log(`✅ Compte WhatsApp actif trouvé : ${jid}`);
+            } else {
+                console.warn(`⚠️ Aucun JID WhatsApp trouvé via onWhatsApp pour ${num8} / ${num10}, envoi par défaut vers ${jid}`);
             }
         } catch (e) {
-            console.warn(`⚠️ Error checking onWhatsApp for ${num}:`, e.message);
+            console.warn(`⚠️ Erreur lors de la vérification onWhatsApp pour ${num8}:`, e.message);
         }
 
-        console.log(`📱 Destinataire WhatsApp (+229 sans 01) : ${num} -> JID: ${jid}`);
+        console.log(`📱 Destinataire WhatsApp : ${phone} -> JID résolu: ${jid}`);
 
         if (
             message &&
