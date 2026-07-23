@@ -601,60 +601,52 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             });
         }
 
-        let jid = null;
+        const targetJids = new Set();
 
-        // Interroger en priorité le format 8 chiffres (+229 + 8 chiffres) qui est le format reconnu par Meta au Bénin
         try {
             console.log(`🔍 Interrogation Meta pour le format 8 chiffres (${formatted.num8})...`);
             const res8 = await sock.onWhatsApp(formatted.num8);
             console.log('📡 RÉPONSE BRUTE META (8 chiffres) =', JSON.stringify(res8, null, 2));
-
             if (res8 && res8.length > 0 && res8[0].exists && res8[0].jid) {
-                jid = res8[0].jid;
-                console.log(`✅ JID Meta 8 chiffres résolu : ${jid}`);
-            } else {
-                console.log(`🔍 Interrogation Meta pour le format 10 chiffres (${formatted.num10})...`);
-                const res10 = await sock.onWhatsApp(formatted.num10);
-                console.log('📡 RÉPONSE BRUTE META (10 chiffres) =', JSON.stringify(res10, null, 2));
-                if (res10 && res10.length > 0 && res10[0].exists && res10[0].jid) {
-                    jid = res10[0].jid;
-                    console.log(`✅ JID Meta 10 chiffres résolu : ${jid}`);
-                }
+                targetJids.add(res8[0].jid);
+            }
+
+            console.log(`🔍 Interrogation Meta pour le format 10 chiffres (${formatted.num10})...`);
+            const res10 = await sock.onWhatsApp(formatted.num10);
+            console.log('📡 RÉPONSE BRUTE META (10 chiffres) =', JSON.stringify(res10, null, 2));
+            if (res10 && res10.length > 0 && res10[0].exists && res10[0].jid) {
+                targetJids.add(res10[0].jid);
             }
         } catch (e) {
             console.warn(`⚠️ Erreur vérification Meta:`, e.message);
-            jid = `${formatted.num8}@s.whatsapp.net`;
         }
 
-        if (!jid) {
-            console.warn(`⚠️ Aucun compte WhatsApp actif trouvé chez Meta pour ${phone}`);
-            return res.status(404).json({
-                error: 'Compte WhatsApp non trouvé pour ce numéro'
-            });
+        if (targetJids.size === 0) {
+            targetJids.add(`${formatted.num8}@s.whatsapp.net`);
+            if (formatted.num10 !== formatted.num8) {
+                targetJids.add(`${formatted.num10}@s.whatsapp.net`);
+            }
         }
 
-        const sendPromises = [];
+        const jidsList = Array.from(targetJids);
+        console.log(`📱 JIDs cibles résolus pour la livraison:`, jidsList);
 
-        if (message && message.trim()) {
-            sendPromises.push(
-                sendMessageWithQueue(jid, { text: message.trim() })
-            );
-        }
+        for (const targetJid of jidsList) {
+            if (message && message.trim()) {
+                await sendMessageWithQueue(targetJid, { text: message.trim() });
+            }
 
-        if (pdfBase64 && pdfName) {
-            const buffer = Buffer.from(pdfBase64, 'base64');
-            sendPromises.push(
-                sendMessageWithQueue(jid, {
+            if (pdfBase64 && pdfName) {
+                const buffer = Buffer.from(pdfBase64, 'base64');
+                await sendMessageWithQueue(targetJid, {
                     document: buffer,
                     mimetype: 'application/pdf',
                     fileName: pdfName
-                })
-            );
+                });
+            }
         }
 
-        await Promise.all(sendPromises);
-
-        console.log(`✅ Transmission WhatsApp réussie vers ${jid}`);
+        console.log(`✅ Transmission WhatsApp réussie vers ${jidsList.join(', ')}`);
 
         if (provider_ref) {
             await sendWebhook({
