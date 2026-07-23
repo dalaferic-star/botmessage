@@ -237,6 +237,15 @@ async function sendMessageWithQueue(jid, content, options = {}) {
                     throw new Error('Bot non connecté');
                 }
 
+                // Simulation de présence humaine (composing) pour valider l'interaction auprès de Meta
+                try {
+                    await sock.sendPresenceUpdate('composing', jid);
+                    await new Promise(r => setTimeout(r, 1200));
+                    await sock.sendPresenceUpdate('paused', jid);
+                } catch (pErr) {
+                    console.warn(`⚠️ Warning presence update [${jid}]:`, pErr.message);
+                }
+
                 console.log(`📤 Transmission WhatsApp à ${jid}`);
                 const result = await sock.sendMessage(jid, content, options);
                 console.log(`📡 RÉPONSE BRUTE META Transmission =`, JSON.stringify(result, null, 2));
