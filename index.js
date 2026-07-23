@@ -659,7 +659,8 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
         return res.json({
             success: true,
             phone: formatted.num10,
-            jid: jid,
+            jids: jidsList,
+            jid: jidsList[0] || null,
             message: 'Message transmis à WhatsApp avec succès'
         });
 
