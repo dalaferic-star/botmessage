@@ -174,11 +174,14 @@ let sock = null;
 let botReady = false;
 let messageQueue = [];
 let isProcessingQueue = false;
+let currentQrCode = null; // Variable globale pour stocker le QR Code
 
 // ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
+// Version corrigée : retourne un unique numéro international sans préfixe "01"
 function formatPhoneNumber(phone) {
     let digits = phone.replace(/\D/g, '');
 
+    // Supprimer les indicatifs régionaux ou le 0 initial
     if (digits.startsWith('00229')) {
         digits = digits.slice(5);
     } else if (digits.startsWith('229')) {
@@ -187,25 +190,18 @@ function formatPhoneNumber(phone) {
         digits = digits.slice(1);
     }
 
-    let num8, num10;
-
-    if (digits.startsWith('01') && digits.length === 10) {
-        num10 = '229' + digits;
-        num8  = '229' + digits.slice(2);
-    } else if (digits.length === 8) {
-        num8  = '229' + digits;
-        num10 = '22901' + digits;
-    } else {
-        num10 = '229' + digits;
-        num8  = '229' + digits;
+    // Si le numéro a 8 chiffres, ajouter l'indicatif 229
+    if (digits.length === 8) {
+        const full = '229' + digits;
+        return { full, digits, isValid: true };
+    }
+    // Si le numéro est déjà au format international (229 + 8 chiffres)
+    if (digits.length === 11 && digits.startsWith('229')) {
+        return { full: digits, digits: digits.slice(3), isValid: true };
     }
 
-    return {
-        num10,
-        num8,
-        digits,
-        isValid: digits.length >= 8
-    };
+    // Autre cas : numéro invalide
+    return { full: null, digits, isValid: false };
 }
 
 // ── Traitement séquentiel de la file d'attente ───────────────────────────
@@ -295,6 +291,7 @@ async function connectToWhatsApp() {
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
         if (qr) {
+            currentQrCode = qr; // Stocker le QR Code pour l'affichage
             const qrUrl =
                 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
                 encodeURIComponent(qr);
@@ -306,6 +303,7 @@ async function connectToWhatsApp() {
         }
         if (connection === 'open') {
             botReady = true;
+            currentQrCode = null; // Plus besoin du QR
             console.log('✅ Bot WhatsApp PRÊT !');
             processMessageQueue();
             try {
@@ -591,76 +589,63 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             return res.status(503).json({ error: 'Bot WhatsApp non connecté' });
         }
 
-        // Formater le numéro
+        // Formater le numéro avec la version corrigée
         const formatted = formatPhoneNumber(phone);
-
         if (!formatted.isValid) {
             return res.status(400).json({
                 error: 'Format de numéro invalide',
-                details: `Le numéro ${phone} n'est pas valide`
+                details: `Le numéro ${phone} n'est pas valide. Attendu : 8 chiffres après l\'indicatif 229.`
             });
         }
 
-        const targetJids = new Set();
+        // Construction du JID par défaut
+        let targetJid = `${formatted.full}@s.whatsapp.net`;
 
+        // Tentative de résolution via onWhatsApp pour obtenir le JID exact
         try {
-            console.log(`🔍 Interrogation Meta pour le format 8 chiffres (${formatted.num8})...`);
-            const res8 = await sock.onWhatsApp(formatted.num8);
-            console.log('📡 RÉPONSE BRUTE META (8 chiffres) =', JSON.stringify(res8, null, 2));
-            if (res8 && res8.length > 0 && res8[0].exists && res8[0].jid) {
-                targetJids.add(res8[0].jid);
-            }
-
-            console.log(`🔍 Interrogation Meta pour le format 10 chiffres (${formatted.num10})...`);
-            const res10 = await sock.onWhatsApp(formatted.num10);
-            console.log('📡 RÉPONSE BRUTE META (10 chiffres) =', JSON.stringify(res10, null, 2));
-            if (res10 && res10.length > 0 && res10[0].exists && res10[0].jid) {
-                targetJids.add(res10[0].jid);
+            console.log(`🔍 Vérification du numéro ${formatted.full} via onWhatsApp...`);
+            const [result] = await sock.onWhatsApp(formatted.full);
+            if (result?.exists && result?.jid) {
+                targetJid = result.jid;
+                console.log(`✅ Numéro trouvé sur WhatsApp, JID: ${targetJid}`);
+            } else {
+                console.log(`ℹ️ Numéro non trouvé sur WhatsApp (ou inexistant), utilisation du JID par défaut: ${targetJid}`);
             }
         } catch (e) {
-            console.warn(`⚠️ Erreur vérification Meta:`, e.message);
+            console.warn(`⚠️ Erreur lors de l'appel onWhatsApp: ${e.message}, utilisation du JID par défaut.`);
         }
 
-        if (targetJids.size === 0) {
-            targetJids.add(`${formatted.num8}@s.whatsapp.net`);
-            if (formatted.num10 !== formatted.num8) {
-                targetJids.add(`${formatted.num10}@s.whatsapp.net`);
-            }
+        console.log(`📱 JID cible pour la livraison: ${targetJid}`);
+
+        // Envoi du message texte si présent
+        if (message && message.trim()) {
+            await sendMessageWithQueue(targetJid, { text: message.trim() });
         }
 
-        const jidsList = Array.from(targetJids);
-        console.log(`📱 JIDs cibles résolus pour la livraison:`, jidsList);
-
-        for (const targetJid of jidsList) {
-            if (message && message.trim()) {
-                await sendMessageWithQueue(targetJid, { text: message.trim() });
-            }
-
-            if (pdfBase64 && pdfName) {
-                const buffer = Buffer.from(pdfBase64, 'base64');
-                await sendMessageWithQueue(targetJid, {
-                    document: buffer,
-                    mimetype: 'application/pdf',
-                    fileName: pdfName
-                });
-            }
+        // Envoi du PDF si présent
+        if (pdfBase64 && pdfName) {
+            const buffer = Buffer.from(pdfBase64, 'base64');
+            await sendMessageWithQueue(targetJid, {
+                document: buffer,
+                mimetype: 'application/pdf',
+                fileName: pdfName
+            });
         }
 
-        console.log(`✅ Transmission WhatsApp réussie vers ${jidsList.join(', ')}`);
+        console.log(`✅ Transmission WhatsApp réussie vers ${targetJid}`);
 
         if (provider_ref) {
             await sendWebhook({
                 provider_ref,
                 status: 'sent',
-                phone: formatted.num10
+                phone: formatted.full
             });
         }
 
         return res.json({
             success: true,
-            phone: formatted.num10,
-            jids: jidsList,
-            jid: jidsList[0] || null,
+            phone: formatted.full,
+            jid: targetJid,
             message: 'Message transmis à WhatsApp avec succès'
         });
 
