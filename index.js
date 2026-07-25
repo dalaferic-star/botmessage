@@ -217,9 +217,21 @@ let sock = null;
 let botReady = false;
 let messageQueue = [];
 let isProcessingQueue = false;
-let currentQrCode = null; // Variable globale pour stocker le QR Code
+let currentQrCode = null;
 let isShuttingDown = false;
 let authStateInstance = null;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+
+// ── Cache de retry messages (CRITIQUE pour éviter les cascades Bad MAC) ──
+// Persiste en dehors de connectToWhatsApp pour survivre aux reconnexions
+const msgRetryCounterCache = {
+    _cache: new Map(),
+    get(key) { return this._cache.get(key); },
+    set(key, value) { this._cache.set(key, value); },
+    del(key) { this._cache.delete(key); },
+    flushAll() { this._cache.clear(); }
+};
 
 // ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
 // Version corrigée : retourne un unique numéro international sans préfixe "01"
@@ -302,9 +314,28 @@ async function sendMessageWithQueue(jid, content, options = {}) {
     });
 }
 
+// ── Reconnexion avec backoff exponentiel ─────────────────────────────────
+function scheduleReconnect(isLogout = false) {
+    if (isShuttingDown) return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+
+    if (isLogout) {
+        reconnectAttempts = 0;
+        console.log('🔄 Génération automatique d\'un nouveau QR Code dans 5s...');
+        reconnectTimer = setTimeout(connectToWhatsApp, 5000);
+        return;
+    }
+
+    reconnectAttempts++;
+    const delay = Math.min(3000 * Math.pow(2, reconnectAttempts - 1), 60000);
+    console.log(`🔄 Reconnexion automatique dans ${Math.round(delay / 1000)}s (tentative #${reconnectAttempts})...`);
+    reconnectTimer = setTimeout(connectToWhatsApp, delay);
+}
+
 // ── Connexion / reconnexion socket WhatsApp ──────────────────────────────
 async function connectToWhatsApp() {
     if (isShuttingDown) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
 
     const pgConfig = getPgConfig();
     let authState;
@@ -320,8 +351,14 @@ async function connectToWhatsApp() {
 
     authStateInstance = authState;
     const { state, saveCreds, clearState } = authState;
-    const { version } = await fetchLatestBaileysVersion();
 
+    // ── Validation intégrité de la session ──
+    if (state.creds) {
+        const hasIdentity = state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId;
+        console.log(`🔍 Session chargée: ${hasIdentity ? 'identité trouvée' : 'session vierge (QR nécessaire)'}`);
+    }
+
+    const { version } = await fetchLatestBaileysVersion();
     console.log(`🔌 Connexion WhatsApp (version WA: ${version.join('.')})`);
 
     sock = makeWASocket({
@@ -331,21 +368,25 @@ async function connectToWhatsApp() {
         printQRInTerminal: false,
         browser: Browsers.macOS('Desktop'),
         connectTimeoutMs: 60_000,
-        retryRequestDelayMs: 2000,
+        retryRequestDelayMs: 2500,
         markOnlineOnConnect: true,
-        keepAliveIntervalMs: 30000,
+        keepAliveIntervalMs: 25000,
         syncFullHistory: false,
+        msgRetryCounterCache,
         getMessage: async (key) => {
-            // Permet à Baileys de traiter les demandes de réémission de clés/messages Signal en cas de Bad MAC
+            // Retourne undefined — Baileys demandera un re-send au serveur WhatsApp
+            // C'est le mécanisme standard pour résoudre les Bad MAC
             return undefined;
         }
     });
 
-    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    // ── Gestionnaire de connexion ──
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
         if (isShuttingDown) return;
 
         if (qr) {
-            currentQrCode = qr; // Stocker le QR Code pour l'affichage
+            currentQrCode = qr;
             const qrUrl =
                 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' +
                 encodeURIComponent(qr);
@@ -355,15 +396,18 @@ async function connectToWhatsApp() {
             console.log(qrUrl);
             console.log('══════════════════════════════════════\n');
         }
+
         if (connection === 'open') {
             botReady = true;
-            currentQrCode = null; // Plus besoin du QR
+            currentQrCode = null;
+            reconnectAttempts = 0;
             console.log('✅ Bot WhatsApp PRÊT !');
             processMessageQueue();
             try {
                 await sock.sendPresenceUpdate('available');
             } catch (e) {}
         }
+
         if (connection === 'close') {
             botReady = false;
             if (isShuttingDown) {
@@ -372,7 +416,8 @@ async function connectToWhatsApp() {
             }
 
             const code = lastDisconnect?.error?.output?.statusCode;
-            console.log('❌ Connexion fermée (code:', code, ')');
+            const msg = lastDisconnect?.error?.message || '';
+            console.log(`❌ Connexion fermée (code: ${code}, msg: ${msg})`);
 
             const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
             const isExplicitLogout = (
@@ -385,7 +430,7 @@ async function connectToWhatsApp() {
             );
 
             if (isReplaced) {
-                console.log('⚠️ Connexion remplacée par une nouvelle instance Render (Code 440). Pas de reconnexion.');
+                console.log('⚠️ Connexion remplacée par une autre instance. Pas de reconnexion.');
                 return;
             }
 
@@ -397,15 +442,15 @@ async function connectToWhatsApp() {
                 if (fs.existsSync(AUTH_DIR)) {
                     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
                 }
-                console.log('🔄 Génération automatique d\'un nouveau QR Code dans 5s...');
-                setTimeout(connectToWhatsApp, 5000);
+                msgRetryCounterCache.flushAll();
+                scheduleReconnect(true);
             } else {
-                console.log('🔄 Reconnexion automatique dans 5s...');
-                setTimeout(connectToWhatsApp, 5000);
+                scheduleReconnect(false);
             }
         }
     });
 
+    // ── Sauvegarde immédiate des credentials à chaque mise à jour ──
     sock.ev.on('creds.update', async () => {
         try {
             await saveCreds();
@@ -415,29 +460,59 @@ async function connectToWhatsApp() {
     });
 
     sock.ev.on('error', (error) => {
-        console.error('❌ Erreur socket WhatsApp:', error);
+        console.error('❌ Erreur socket WhatsApp:', error?.message || error);
     });
 }
 
-// ── Écoute des signaux d'arrêt Render ────────────────────────────────────
-async function handleShutdown(signal) {
+// ── Écoute des signaux d'arrêt Render (SIGTERM bloquant + timeout) ───────
+function handleShutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`🛑 ${signal} reçu — fermeture propre du socket WhatsApp...`);
-    
-    if (sock) {
-        try { sock.end(undefined); } catch (e) {}
-    }
 
-    if (authStateInstance?.flushPendingWrites) {
-        try {
-            await authStateInstance.flushPendingWrites();
-        } catch (e) {
-            console.error('⚠️ Erreur lors de la finalisation des écritures NeonDB:', e.message);
+    // Timeout de sécurité : Render donne ~10s, on force l'exit après 8s
+    const forceExitTimer = setTimeout(() => {
+        console.log('⚠️ Timeout de shutdown atteint — exit forcé.');
+        process.exit(0);
+    }, 8000);
+    forceExitTimer.unref();
+
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+
+    // Sauvegarder les creds actuelles avant de fermer le socket
+    const shutdownAsync = async () => {
+        // 1. Sauvegarder les creds en cours AVANT de fermer le socket
+        if (authStateInstance?.saveCreds) {
+            try {
+                await authStateInstance.saveCreds();
+                console.log('✅ Credentials sauvegardés avant shutdown.');
+            } catch (e) {
+                console.error('⚠️ Erreur sauvegarde creds shutdown:', e.message);
+            }
         }
-    }
 
-    process.exit(0);
+        // 2. Fermer le socket
+        if (sock) {
+            try { sock.end(undefined); } catch (e) {}
+        }
+
+        // 3. Attendre que toutes les écritures NeonDB en vol se terminent
+        if (authStateInstance?.flushPendingWrites) {
+            try {
+                await authStateInstance.flushPendingWrites();
+            } catch (e) {
+                console.error('⚠️ Erreur flush NeonDB shutdown:', e.message);
+            }
+        }
+
+        console.log('🏁 Shutdown propre terminé.');
+        process.exit(0);
+    };
+
+    shutdownAsync().catch((err) => {
+        console.error('❌ Erreur critique shutdown:', err.message);
+        process.exit(1);
+    });
 }
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
@@ -741,7 +816,36 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
 });
 
 // ── Démarrage ──────────────────────────────────────────────────────────────
-app.listen(PORT, () => console.log(`🚀 BankRDV WhatsApp Bot — port ${PORT}`));
+app.listen(PORT, () => {
+    console.log(`🚀 BankRDV WhatsApp Bot — port ${PORT}`);
+
+    // ── Anti-veille Render : Self-ping via l'URL publique toutes les 4 min ──
+    // Render met en veille les conteneurs gratuits après ~15 min d'inactivité.
+    // Le self-ping passe par le load balancer Render → compte comme trafic entrant.
+    const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
+    if (RENDER_URL) {
+        const KEEP_ALIVE_INTERVAL = 4 * 60 * 1000; // 4 minutes
+        setInterval(() => {
+            if (isShuttingDown) return;
+            fetch(`${RENDER_URL}/health`)
+                .then(r => {
+                    if (r.ok) console.log(`💓 Keep-alive ping OK (${new Date().toISOString()})`);
+                })
+                .catch(() => {
+                    console.warn('⚠️ Keep-alive ping échoué (le service est peut-être en redémarrage)');
+                });
+        }, KEEP_ALIVE_INTERVAL);
+        console.log(`💓 Anti-veille Render activé : self-ping toutes les 4 min vers ${RENDER_URL}/health`);
+    } else {
+        console.log('ℹ️ RENDER_EXTERNAL_URL non défini — anti-veille désactivé (pas sur Render ou plan payant)');
+        // Fallback : ping localhost (utile en développement local ou si l'URL externe n'est pas dispo)
+        setInterval(() => {
+            if (isShuttingDown) return;
+            fetch(`http://localhost:${PORT}/health`).catch(() => {});
+        }, 4 * 60 * 1000);
+    }
+});
+
 connectToWhatsApp().catch(e => {
     console.error('Erreur démarrage:', e.message);
     process.exit(1);
