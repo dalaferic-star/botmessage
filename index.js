@@ -80,6 +80,7 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
     `);
 
     const cache = new Map();
+    const pendingWrites = new Set();
 
     try {
         const res = await pool.query('SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
@@ -96,26 +97,44 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
 
     const writeData = async (keyId, data) => {
         cache.set(keyId, data);
+        const promise = (async () => {
+            try {
+                const value = JSON.stringify(data, BufferJSON.replacer);
+                await pool.query(
+                    `INSERT INTO whatsapp_sessions (session_id, key_id, data, updated_at)
+                     VALUES ($1, $2, $3, NOW())
+                     ON CONFLICT (session_id, key_id)
+                     DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+                    [sessionId, keyId, value]
+                );
+            } catch (e) {
+                console.error(`⚠️ Erreur écriture NeonDB [${keyId}]:`, e.message);
+            }
+        })();
+
+        pendingWrites.add(promise);
         try {
-            const value = JSON.stringify(data, BufferJSON.replacer);
-            await pool.query(
-                `INSERT INTO whatsapp_sessions (session_id, key_id, data, updated_at)
-                 VALUES ($1, $2, $3, NOW())
-                 ON CONFLICT (session_id, key_id)
-                 DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-                [sessionId, keyId, value]
-            );
-        } catch (e) {
-            console.error(`⚠️ Erreur écriture NeonDB [${keyId}]:`, e.message);
+            await promise;
+        } finally {
+            pendingWrites.delete(promise);
         }
     };
 
     const deleteData = async (keyId) => {
         cache.delete(keyId);
+        const promise = (async () => {
+            try {
+                await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
+            } catch (e) {
+                console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
+            }
+        })();
+
+        pendingWrites.add(promise);
         try {
-            await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
-        } catch (e) {
-            console.error(`⚠️ Erreur suppression NeonDB [${keyId}]:`, e.message);
+            await promise;
+        } finally {
+            pendingWrites.delete(promise);
         }
     };
 
@@ -134,6 +153,20 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
                     for (const id of ids) {
                         const keyId = `${type}-${id}`;
                         let value = cache.get(keyId);
+                        if (!value) {
+                            try {
+                                const dbRes = await pool.query(
+                                    'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                                    [sessionId, keyId]
+                                );
+                                if (dbRes.rows.length > 0) {
+                                    value = JSON.parse(dbRes.rows[0].data, BufferJSON.reviver);
+                                    cache.set(keyId, value);
+                                }
+                            } catch (err) {
+                                console.error(`⚠️ Erreur lecture DB fallback [${keyId}]:`, err.message);
+                            }
+                        }
                         if (type === 'app-state-sync-key' && value) {
                             value = proto.Message.AppStateSyncKeyData.fromObject(value);
                         }
@@ -160,14 +193,24 @@ async function usePgAuthState(pgConfig, sessionId = 'bankrdv_whatsapp') {
                 }
             }
         },
-        saveCreds: () => writeData('creds', creds),
+        saveCreds: async () => {
+            await writeData('creds', creds);
+        },
         clearState: async () => {
             cache.clear();
             await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
             console.log('🗑️ Clés de session réinitialisées dans NeonDB.');
+        },
+        flushPendingWrites: async () => {
+            if (pendingWrites.size > 0) {
+                console.log(`⏳ Attente de la finalisation de ${pendingWrites.size} écritures NeonDB en cours...`);
+                await Promise.all(Array.from(pendingWrites));
+                console.log('✅ Écritures NeonDB finalisées.');
+            }
         }
     };
 }
+
 
 // ── État global du socket ──────────────────────────────────────────────────
 let sock = null;
@@ -175,6 +218,8 @@ let botReady = false;
 let messageQueue = [];
 let isProcessingQueue = false;
 let currentQrCode = null; // Variable globale pour stocker le QR Code
+let isShuttingDown = false;
+let authStateInstance = null;
 
 // ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
 // Version corrigée : retourne un unique numéro international sans préfixe "01"
@@ -259,6 +304,8 @@ async function sendMessageWithQueue(jid, content, options = {}) {
 
 // ── Connexion / reconnexion socket WhatsApp ──────────────────────────────
 async function connectToWhatsApp() {
+    if (isShuttingDown) return;
+
     const pgConfig = getPgConfig();
     let authState;
 
@@ -271,6 +318,7 @@ async function connectToWhatsApp() {
         authState = await useMultiFileAuthState(AUTH_DIR);
     }
 
+    authStateInstance = authState;
     const { state, saveCreds, clearState } = authState;
     const { version } = await fetchLatestBaileysVersion();
 
@@ -286,10 +334,16 @@ async function connectToWhatsApp() {
         retryRequestDelayMs: 2000,
         markOnlineOnConnect: true,
         keepAliveIntervalMs: 30000,
-        syncFullHistory: false
+        syncFullHistory: false,
+        getMessage: async (key) => {
+            // Permet à Baileys de traiter les demandes de réémission de clés/messages Signal en cas de Bad MAC
+            return undefined;
+        }
     });
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+        if (isShuttingDown) return;
+
         if (qr) {
             currentQrCode = qr; // Stocker le QR Code pour l'affichage
             const qrUrl =
@@ -312,6 +366,11 @@ async function connectToWhatsApp() {
         }
         if (connection === 'close') {
             botReady = false;
+            if (isShuttingDown) {
+                console.log('🛑 Connexion fermée suite à l\'arrêt du processus (SIGTERM/SIGINT).');
+                return;
+            }
+
             const code = lastDisconnect?.error?.output?.statusCode;
             console.log('❌ Connexion fermée (code:', code, ')');
 
@@ -347,28 +406,43 @@ async function connectToWhatsApp() {
         }
     });
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+        try {
+            await saveCreds();
+        } catch (err) {
+            console.error('⚠️ Erreur sauvegarde creds WhatsApp:', err.message);
+        }
+    });
+
     sock.ev.on('error', (error) => {
         console.error('❌ Erreur socket WhatsApp:', error);
     });
 }
 
 // ── Écoute des signaux d'arrêt Render ────────────────────────────────────
-process.on('SIGTERM', () => {
-    console.log('🛑 SIGTERM reçu — fermeture propre du socket WhatsApp...');
+async function handleShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`🛑 ${signal} reçu — fermeture propre du socket WhatsApp...`);
+    
     if (sock) {
         try { sock.end(undefined); } catch (e) {}
     }
-    process.exit(0);
-});
 
-process.on('SIGINT', () => {
-    console.log('🛑 SIGINT reçu — fermeture propre du socket WhatsApp...');
-    if (sock) {
-        try { sock.end(undefined); } catch (e) {}
+    if (authStateInstance?.flushPendingWrites) {
+        try {
+            await authStateInstance.flushPendingWrites();
+        } catch (e) {
+            console.error('⚠️ Erreur lors de la finalisation des écritures NeonDB:', e.message);
+        }
     }
+
     process.exit(0);
-});
+}
+
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.on('SIGINT', () => handleShutdown('SIGINT'));
+
 
 async function sendWebhook(payload) {
     if (!WEBHOOK_URL) {
