@@ -18,4 +18,4 @@ RUN mkdir -p auth_info
 
 EXPOSE 3000
 
-CMD ["node", "index.js"]
+CMD ["node", "--max-old-space-size=384", "--optimize-for-size", "index.js"]
