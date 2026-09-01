@@ -89,7 +89,7 @@ async function useHybridAuthState(sessionId = 'bankrdv_whatsapp') {
         fs.mkdirSync(AUTH_DIR, { recursive: true });
     }
 
-    // 1. Initialiser le stockage local Baileys (toujours disponible comme filet de sécurité)
+    // 1. Initialiser le stockage local Baileys (filet de sécurité permanent)
     const localAuthState = await useMultiFileAuthState(AUTH_DIR);
     const pgConfig = getPgConfig();
 
@@ -322,6 +322,35 @@ class BoundedCache {
 }
 const msgRetryCounterCache = new BoundedCache(200);
 
+// ── Cache des résolutions onWhatsApp (évite le probing répété) ─────────────
+const onWhatsAppCache = new Map();
+async function checkOnWhatsAppWithCache(fullNumber) {
+    if (!sock || !botReady) return null;
+
+    const cached = onWhatsAppCache.get(fullNumber);
+    if (cached && (Date.now() - cached.timestamp < 3600000)) { // 1 heure de cache
+        return cached.jid;
+    }
+
+    try {
+        // Micro-pause aléatoire (150-400ms) pour éviter les requêtes en rafale
+        await new Promise(r => setTimeout(r, Math.floor(Math.random() * 250) + 150));
+        console.log(`🔍 Vérification du numéro ${fullNumber} sur WhatsApp...`);
+        const [result] = await sock.onWhatsApp(fullNumber);
+        if (result?.exists && result?.jid) {
+            onWhatsAppCache.set(fullNumber, { jid: result.jid, timestamp: Date.now() });
+            if (onWhatsAppCache.size > 500) {
+                const oldest = onWhatsAppCache.keys().next().value;
+                onWhatsAppCache.delete(oldest);
+            }
+            return result.jid;
+        }
+    } catch (e) {
+        console.warn(`⚠️ Résolution onWhatsApp ignorée: ${e.message}`);
+    }
+    return null;
+}
+
 // ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
 function formatPhoneNumber(phone) {
     let digits = phone.replace(/\D/g, '');
@@ -345,7 +374,40 @@ function formatPhoneNumber(phone) {
     return { full: null, digits, isValid: false };
 }
 
-// ── Traitement séquentiel de la file d'attente ───────────────────────────
+// ── Simulation de présence humaine avancée (Anti-Ban Meta) ─────────────────
+async function simulateHumanPresence(jid, textContent = null, isMedia = false) {
+    if (!sock || !botReady) return;
+
+    try {
+        // 1. Passage en ligne pour ce contact
+        await sock.sendPresenceUpdate('available', jid);
+
+        let typingDuration = 2000;
+        if (isMedia) {
+            // Simulation du temps de sélection / attachement d'un document (2.2s à 4.2s)
+            typingDuration = Math.floor(Math.random() * 2000) + 2200;
+        } else if (textContent) {
+            const length = textContent.length;
+            // Vitesse moyenne de frappe humaine (~35ms par caractère) + variation aléatoire (jitter)
+            const baseTime = Math.min(Math.max(length * 35, 1800), 5500);
+            const jitter = (Math.random() - 0.5) * 800; // ±400ms de variation
+            typingDuration = Math.floor(baseTime + jitter);
+        }
+
+        // 2. Affichage réaliste de l'état "en train d'écrire..."
+        await sock.sendPresenceUpdate('composing', jid);
+        await new Promise(resolve => setTimeout(resolve, typingDuration));
+
+        // 3. Brève pause naturelle avant l'envoi physique du message (250 à 450ms)
+        await sock.sendPresenceUpdate('paused', jid);
+        await new Promise(resolve => setTimeout(resolve, Math.floor(Math.random() * 200) + 250));
+
+    } catch (e) {
+        // Les erreurs de présence ne doivent jamais bloquer l'envoi
+    }
+}
+
+// ── Traitement séquentiel de la file d'attente avec tempo humain ────────────
 async function processMessageQueue() {
     if (isProcessingQueue || messageQueue.length === 0) {
         return;
@@ -360,7 +422,11 @@ async function processMessageQueue() {
         } catch (error) {
             console.error('❌ Erreur envoi message en file d\'attente:', error?.message || error);
         }
-        await new Promise(resolve => setTimeout(resolve, 800));
+
+        // Intervalle humain aléatoire entre 2 envois successifs (1.8s à 3.5s)
+        // Évite le comportement "rafale robotique" détecté par les algorithmes Meta
+        const interMessageDelay = Math.floor(Math.random() * 1700) + 1800;
+        await new Promise(resolve => setTimeout(resolve, interMessageDelay));
     }
 
     isProcessingQueue = false;
@@ -374,14 +440,13 @@ async function sendMessageWithQueue(jid, content, options = {}) {
                     throw new Error('Bot non connecté');
                 }
 
-                // Simulation légère de présence
-                try {
-                    await sock.sendPresenceUpdate('composing', jid);
-                    await new Promise(r => setTimeout(r, 1000));
-                    await sock.sendPresenceUpdate('paused', jid);
-                } catch (pErr) { }
+                const isMedia = Boolean(content.document || content.image || content.video);
+                const textContent = content.text || (typeof content === 'string' ? content : null);
 
-                console.log(`📤 Transmission WhatsApp à ${jid}`);
+                // Simulation de frappe / préparation humaine
+                await simulateHumanPresence(jid, textContent, isMedia);
+
+                console.log(`📤 Transmission WhatsApp à ${jid} (${isMedia ? 'Document' : 'Texte'})`);
                 const result = await sock.sendMessage(jid, content, options);
                 console.log(`✅ Message acheminé à ${jid}`);
                 resolve(result);
@@ -457,13 +522,13 @@ async function connectToWhatsApp() {
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
-        browser: Browsers.macOS('Desktop'),
+        browser: Browsers.macOS('Desktop'), // Signature officielle stable WhatsApp Desktop
         connectTimeoutMs: 30_000,
         defaultQueryTimeoutMs: 30_000,
         retryRequestDelayMs: 2500,
-        markOnlineOnConnect: false, // Économise la batterie et la bande passante
+        markOnlineOnConnect: false, // Évite le statut "En ligne 24h/24" qui alerte les filtres Meta
         keepAliveIntervalMs: 25_000,
-        syncFullHistory: false, // CRITIQUE pour économiser plusieurs centaines de Mo de RAM
+        syncFullHistory: false, // CRITIQUE pour économiser la RAM
         shouldIgnoreJid: (jid) => {
             // Ignorer les statuts/stories et les broadcasts pour préserver 100% de la RAM
             if (!jid) return false;
@@ -530,6 +595,51 @@ async function connectToWhatsApp() {
                 scheduleReconnect(true);
             } else {
                 scheduleReconnect(false);
+            }
+        }
+    });
+
+    // ── Gestionnaire des messages entrants & accusés de lecture humains ─────
+    // CRITIQUE ANTI-BAN : Un compte qui ne lit jamais ses messages entrants est catégorisé en bot spammeur par Meta.
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify') return;
+
+        for (const msg of messages) {
+            // Ignorer nos propres messages ou les diffusions
+            if (msg.key.fromMe || !msg.key.remoteJid || msg.key.remoteJid.endsWith('@broadcast')) {
+                continue;
+            }
+
+            const remoteJid = msg.key.remoteJid;
+            console.log(`📩 Message entrant reçu de ${remoteJid}`);
+
+            // 1. Simulation de lecture humaine avec délai aléatoire réaliste (1.8s à 3.8s)
+            const readDelay = Math.floor(Math.random() * 2000) + 1800;
+            setTimeout(async () => {
+                try {
+                    if (sock && botReady) {
+                        // Marquer comme lu (deux coches bleues)
+                        await sock.readMessages([msg.key]);
+                        // Passage bref en ligne pour ce contact
+                        await sock.sendPresenceUpdate('available', remoteJid);
+                    }
+                } catch (e) { }
+            }, readDelay);
+
+            // 2. Transmission de la réponse du client au webhook BankRDV
+            if (WEBHOOK_URL) {
+                const messageText = msg.message?.conversation ||
+                    msg.message?.extendedTextMessage?.text ||
+                    msg.message?.imageMessage?.caption ||
+                    '';
+
+                sendWebhook({
+                    event: 'message_received',
+                    from: remoteJid,
+                    pushName: msg.pushName || '',
+                    text: messageText,
+                    timestamp: msg.messageTimestamp
+                }).catch(() => { });
             }
         }
     });
@@ -633,7 +743,13 @@ app.get('/health', (req, res) => {
             heapUsed: `${Math.round(mem.heapUsed / 1024 / 1024)} MB`,
             heapTotal: `${Math.round(mem.heapTotal / 1024 / 1024)} MB`
         },
-        queueLength: messageQueue.length
+        queueLength: messageQueue.length,
+        antiBanFeatures: {
+            humanTypingSimulation: 'dynamique (35ms/char + jitter)',
+            readReceipts: 'activés avec délai aléatoire (1.8s - 3.8s)',
+            interMessageJitter: '1.8s - 3.5s',
+            onWhatsAppCache: `${onWhatsAppCache.size} numéros en cache`
+        }
     });
 });
 
@@ -656,10 +772,10 @@ app.get('/qr', (req, res) => {
             </head>
             <body>
                 <div class="card">
-                    <span class="badge">● Opérationnel</span>
+                    <span class="badge">● Opérationnel & Protection Anti-Ban</span>
                     <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
                     <h2 style="color: #059669; margin: 0 0 10px 0;">Bot WhatsApp Connecté !</h2>
-                    <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le bot est actif et synchronisé sous la signature WhatsApp Desktop.</p>
+                    <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le bot est actif avec simulation de présence humaine (frappe dynamique, tempo aléatoire et lecture automatique des réponses).</p>
                     <p style="color: #64748b; font-size: 13px;">Stockage actif : <b>${activeStorageType}</b></p>
                     <a href="/reset-session" class="btn-danger" onclick="return confirm('Voulez-vous vraiment réinitialiser la session WhatsApp ?');">🔄 Réinitialiser la Session</a>
                 </div>
@@ -822,25 +938,21 @@ app.post('/api/send-message', checkSecret, async (req, res) => {
             });
         }
 
+        // Résolution via cache / interrogation onWhatsApp avec protection anti-probing
         let targetJid = `${formatted.full}@s.whatsapp.net`;
-
-        try {
-            console.log(`🔍 Vérification du numéro ${formatted.full} sur WhatsApp...`);
-            const [result] = await sock.onWhatsApp(formatted.full);
-            if (result?.exists && result?.jid) {
-                targetJid = result.jid;
-                console.log(`✅ Numéro trouvé sur WhatsApp: ${targetJid}`);
-            }
-        } catch (e) {
-            console.warn(`⚠️ Résolution onWhatsApp ignorée: ${e.message}`);
+        const resolvedJid = await checkOnWhatsAppWithCache(formatted.full);
+        if (resolvedJid) {
+            targetJid = resolvedJid;
         }
 
-        console.log(`📱 Livraison vers: ${targetJid}`);
+        console.log(`📱 Livraison programmée vers: ${targetJid}`);
 
+        // Envoi du message texte avec présence humaine
         if (message && message.trim()) {
             await sendMessageWithQueue(targetJid, { text: message.trim() });
         }
 
+        // Envoi du PDF si présent avec délai de document
         if (pdfBase64 && pdfName) {
             const buffer = Buffer.from(pdfBase64, 'base64');
             await sendMessageWithQueue(targetJid, {
@@ -891,7 +1003,7 @@ app.listen(PORT, () => {
     const keepAliveEnabled = process.env.ENABLE_KEEP_ALIVE !== 'false';
 
     if (RENDER_URL && keepAliveEnabled) {
-        const KEEP_ALIVE_INTERVAL = 9 * 60 * 1000; // 9 minutes (Render s'endort après 15 min)
+        const KEEP_ALIVE_INTERVAL = 9 * 60 * 1000; // 9 minutes
         setInterval(() => {
             if (isShuttingDown) return;
             fetch(`${RENDER_URL}/health`)
@@ -906,7 +1018,7 @@ app.listen(PORT, () => {
     }
 });
 
-// Démarrage résilient (ne crash jamais le processus en boucle)
+// Démarrage résilient
 connectToWhatsApp().catch(e => {
     console.error('⚠️ Avertissement lors du démarrage initial:', e.message);
     scheduleReconnect(false);
