@@ -1,6 +1,8 @@
-FROM node:18-bullseye-slim
+FROM node:22-slim
 
-# Baileys n'a pas besoin de Chromium — image ultra légère
+ENV NODE_ENV=production \
+    PORT=3000
+
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     --no-install-recommends \
@@ -9,13 +11,18 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install --production
+RUN npm ci --omit=dev && npm cache clean --force
 
 COPY . .
 
-# Dossier de session WhatsApp persistant
-RUN mkdir -p auth_info
+# Dossier de session WhatsApp persistant appartenant à l'utilisateur non-root
+RUN mkdir -p /app/auth_info && chown -R node:node /app
+
+USER node
 
 EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["node", "--max-old-space-size=384", "--optimize-for-size", "index.js"]

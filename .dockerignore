@@ -4,6 +4,11 @@ npm-debug.log
 .gitignore
 README.md
 .env
+.env.*
+!.env.example
+auth_info
 session_data
+tests
+test_bot_direct.js
 .DS_Store
 *.log

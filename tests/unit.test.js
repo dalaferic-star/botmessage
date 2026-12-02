@@ -1,0 +1,259 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { formatPhoneNumber, extractPhoneFromJid } = require('../src/phone');
+const {
+    createSecretMiddleware,
+    TtlCache,
+    SlidingWindowRateLimiter,
+    safeSecretEqual
+} = require('../src/security');
+const {
+    parseIncomingMessage,
+    formatInteractiveAsText,
+    buildOutgoingPayloads,
+    toBaileysMessageContent
+} = require('../src/media');
+const { OptOutStore, OutboxQueue } = require('../src/storage');
+
+test('formatPhoneNumber — supporte le format Bénin 10 chiffres (01XXXXXXXX et +22901XXXXXXXX)', () => {
+    const local10 = formatPhoneNumber('01 97 12 34 56');
+    assert.equal(local10.isValid, true);
+    assert.equal(local10.full, '2290197123456');
+    assert.equal(local10.legacyFallback, '22997123456');
+    assert.equal(local10.country, 'BJ');
+    assert.equal(local10.normalizedFromLegacy, false);
+
+    const intl13 = formatPhoneNumber('+229 01 97 12 34 56');
+    assert.equal(intl13.isValid, true);
+    assert.equal(intl13.full, '2290197123456');
+    assert.equal(intl13.normalizedFromLegacy, false);
+
+    const intl00 = formatPhoneNumber('002290197123456');
+    assert.equal(intl00.isValid, true);
+    assert.equal(intl00.full, '2290197123456');
+});
+
+test('formatPhoneNumber — normalise les anciens numéros Bénin 8 chiffres vers 10 chiffres avec fallback', () => {
+    const legacyLocal = formatPhoneNumber('97123456');
+    assert.equal(legacyLocal.isValid, true);
+    assert.equal(legacyLocal.full, '2290197123456');
+    assert.equal(legacyLocal.legacyFallback, '22997123456');
+    assert.equal(legacyLocal.normalizedFromLegacy, true);
+
+    const legacy229 = formatPhoneNumber('22997123456');
+    assert.equal(legacy229.isValid, true);
+    assert.equal(legacy229.full, '2290197123456');
+    assert.equal(legacy229.legacyFallback, '22997123456');
+    assert.equal(legacy229.normalizedFromLegacy, true);
+});
+
+test('formatPhoneNumber — accepte E.164 international et rejette les numéros béninois invalides', () => {
+    const fr = formatPhoneNumber('+33 6 12 34 56 78');
+    assert.equal(fr.isValid, true);
+    assert.equal(fr.full, '33612345678');
+    assert.equal(fr.country, 'INTL');
+
+    const badBenin9 = formatPhoneNumber('+229 197123456');
+    assert.equal(badBenin9.isValid, false);
+
+    const badBeninWrongPrefix = formatPhoneNumber('+229 0297123456');
+    assert.equal(badBeninWrongPrefix.isValid, false);
+
+    assert.equal(formatPhoneNumber('').isValid, false);
+    assert.equal(formatPhoneNumber('1234').isValid, false);
+    assert.equal(extractPhoneFromJid('2290197123456:12@s.whatsapp.net'), '2290197123456');
+});
+
+test('security — checkSecret rejette bankrdv_secret_2026 et refuse en fail-closed si secret absent', () => {
+    const mockRes = () => {
+        const res = { statusCode: 200, body: null };
+        res.status = (code) => {
+            res.statusCode = code;
+            return res;
+        };
+        res.json = (payload) => {
+            res.body = payload;
+            return res;
+        };
+        return res;
+    };
+
+    // Fail-closed si secret non configuré
+    const mwUnset = createSecretMiddleware(() => '');
+    const resUnset = mockRes();
+    let nextCalled = false;
+    mwUnset({ headers: { 'x-bot-secret': 'bankrdv_secret_2026' } }, resUnset, () => { nextCalled = true; });
+    assert.equal(nextCalled, false);
+    assert.equal(resUnset.statusCode, 503);
+
+    // Rejette ancien secret hardcodé même quand un vrai secret est défini
+    const mwSet = createSecretMiddleware(() => 'super_secret_edu_ia_2026');
+    const resOld = mockRes();
+    mwSet({ headers: { 'x-bot-secret': 'bankrdv_secret_2026' } }, resOld, () => { nextCalled = true; });
+    assert.equal(nextCalled, false);
+    assert.equal(resOld.statusCode, 401);
+
+    // Accepte le bon secret
+    const resOk = mockRes();
+    mwSet({ headers: { 'x-bot-secret': 'super_secret_edu_ia_2026' } }, resOk, () => { nextCalled = true; });
+    assert.equal(nextCalled, true);
+
+    assert.equal(safeSecretEqual('abc', 'abc'), true);
+    assert.equal(safeSecretEqual('abc', 'abcd'), false);
+});
+
+test('security — TtlCache déduplication & SlidingWindowRateLimiter par utilisateur', () => {
+    const cache = new TtlCache({ maxSize: 2, ttlMs: 1000 });
+    cache.set('m1', true, 100);
+    assert.equal(cache.has('m1', 500), true);
+    assert.equal(cache.has('m1', 1200), false);
+
+    cache.set('m2', true, 2000);
+    cache.set('m3', true, 2000);
+    cache.set('m4', true, 2000); // éviction LRU/FIFO de m2
+    assert.equal(cache.has('m2', 2001), false);
+    assert.equal(cache.has('m4', 2001), true);
+
+    const limiter = new SlidingWindowRateLimiter({ maxRequests: 2, windowMs: 60000 });
+    assert.equal(limiter.check('user1', 1000).allowed, true);
+    assert.equal(limiter.check('user1', 2000).allowed, true);
+    const blocked1 = limiter.check('user1', 3000);
+    assert.equal(blocked1.allowed, false);
+    assert.equal(blocked1.shouldNotify, true);
+    const blocked2 = limiter.check('user1', 4000);
+    assert.equal(blocked2.allowed, false);
+    assert.equal(blocked2.shouldNotify, false); // pas de spam d'avertissement
+});
+
+test('media — parsing multimodal (texte, note vocale, image, PDF, réponse interactive)', async () => {
+    const fakeDownloader = async () => Buffer.from('hello-media');
+
+    // Note vocale
+    const voiceParsed = await parseIncomingMessage(
+        {
+            message: {
+                audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus', seconds: 12, fileLength: 11 }
+            }
+        },
+        null,
+        { enableMediaDownload: true, maxMediaBytes: 1024, downloader: fakeDownloader }
+    );
+    assert.equal(voiceParsed.messageType, 'voice_note');
+    assert.equal(voiceParsed.media.ptt, true);
+    assert.equal(voiceParsed.media.seconds, 12);
+    assert.equal(Buffer.from(voiceParsed.media.base64, 'base64').toString(), 'hello-media');
+
+    // Image d'exercice avec légende
+    const imgParsed = await parseIncomingMessage(
+        {
+            message: {
+                imageMessage: { caption: 'Aide-moi sur cet exercice de maths', mimetype: 'image/jpeg', fileLength: 11 }
+            }
+        },
+        null,
+        { enableMediaDownload: true, maxMediaBytes: 1024, downloader: fakeDownloader }
+    );
+    assert.equal(imgParsed.messageType, 'image');
+    assert.equal(imgParsed.text, 'Aide-moi sur cet exercice de maths');
+    assert.ok(imgParsed.media.base64);
+
+    // Document PDF trop volumineux (téléchargement ignoré proprement)
+    const bigPdf = await parseIncomingMessage(
+        {
+            message: {
+                documentMessage: { fileName: 'cours_svt.pdf', mimetype: 'application/pdf', fileLength: 10_000_000 }
+            }
+        },
+        null,
+        { enableMediaDownload: true, maxMediaBytes: 1024, downloader: fakeDownloader }
+    );
+    assert.equal(bigPdf.messageType, 'document');
+    assert.equal(bigPdf.media.fileName, 'cours_svt.pdf');
+    assert.equal(bigPdf.media.base64, null);
+    assert.match(bigPdf.media.downloadSkippedReason, /trop volumineux/i);
+
+    // Réponse de liste interactive
+    const listReply = await parseIncomingMessage(
+        {
+            message: {
+                listResponseMessage: {
+                    title: 'Mathématiques 3ème',
+                    singleSelectReply: { selectedRowId: 'mat_3e' }
+                }
+            }
+        },
+        null
+    );
+    assert.equal(listReply.messageType, 'interactive');
+    assert.equal(listReply.interactive.id, 'mat_3e');
+});
+
+test('media — construction payloads sortants multimodaux et menu interactif', () => {
+    const rendered = formatInteractiveAsText({
+        header: 'EDU-IA BENIN',
+        body: 'Choisissez votre matière :',
+        buttons: [
+            { id: 'maths', title: 'Mathématiques' },
+            { id: 'physique', title: 'Physique-Chimie' }
+        ],
+        footer: 'Répondez par le numéro'
+    });
+    assert.match(rendered, /\*EDU-IA BENIN\*/);
+    assert.match(rendered, /1\. Mathématiques/);
+    assert.match(rendered, /2\. Physique-Chimie/);
+
+    const items = buildOutgoingPayloads({
+        message: 'Voici votre fiche',
+        pdfBase64: Buffer.from('%PDF-1.4').toString('base64'),
+        pdfName: 'fiche.pdf',
+        media: [{ type: 'voice_note', base64: Buffer.from('ogg').toString('base64') }]
+    });
+    assert.equal(items.length, 3);
+    assert.equal(items[0].kind, 'text');
+    assert.equal(items[1].kind, 'document');
+    assert.equal(items[2].kind, 'audio');
+    assert.equal(items[2].ptt, true);
+
+    const baileysDoc = toBaileysMessageContent(items[1]);
+    assert.ok(Buffer.isBuffer(baileysDoc.document));
+    assert.equal(baileysDoc.fileName, 'fiche.pdf');
+});
+
+test('storage — OptOutStore & OutboxQueue (idempotence provider_ref + livraison asynchrone)', async () => {
+    const optOut = new OptOutStore({ sessionId: 'test', dbContext: { active: false, pool: null } });
+    await optOut.optOut('2290197123456');
+    assert.equal(optOut.isOptedOut('2290197123456'), true);
+    await optOut.optIn('2290197123456');
+    assert.equal(optOut.isOptedOut('2290197123456'), false);
+
+    const delivered = [];
+    const queue = new OutboxQueue({
+        sessionId: 'test',
+        dbContext: { active: false, pool: null },
+        sendIntervalMs: 10,
+        maxRetries: 2,
+        sender: async (job) => {
+            delivered.push(job);
+            return { jid: `${job.phone}@s.whatsapp.net`, messageIds: ['msg-1'] };
+        }
+    });
+
+    const first = await queue.enqueue({
+        providerRef: 'ref-unique-1',
+        phone: '2290197123456',
+        items: [{ kind: 'text', text: 'Bonjour EDU-IA' }]
+    });
+    assert.equal(first.duplicate, false);
+
+    const dup = await queue.enqueue({
+        providerRef: 'ref-unique-1',
+        phone: '2290197123456',
+        items: [{ kind: 'text', text: 'Doublon' }]
+    });
+    assert.equal(dup.duplicate, true);
+
+    const res = await queue.waitForJob(first.job.id);
+    assert.equal(res.jid, '2290197123456@s.whatsapp.net');
+    assert.equal(delivered.length, 1);
+});

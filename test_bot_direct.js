@@ -1,11 +1,15 @@
-// Test direct d'envoi du bot WhatsApp
-const BOT_URL = 'https://whatsapp-bot-pf3e.onrender.com/api/send-message';
-const BOT_SECRET = 'bankrdv_secret_2026';
+// Test direct d'envoi du canal WhatsApp EDU-IA BENIN
+const BOT_URL = process.env.BOT_URL || 'http://localhost:3000/api/send-message';
+const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || '';
+const testPhone = process.argv[2] || '2290197000000';
 
-const testPhone = process.argv[2] || '22997000000';
+if (!BOT_SECRET) {
+    console.error('❌ Définissez WHATSAPP_BOT_SECRET dans votre environnement avant d\'exécuter ce test.');
+    process.exit(1);
+}
 
 async function testSend() {
-    console.log(`📤 Test d'envoi direct vers ${testPhone}...`);
+    console.log(`📤 Test d'envoi EDU-IA BENIN vers ${testPhone} via ${BOT_URL}...`);
     try {
         const res = await fetch(BOT_URL, {
             method: 'POST',
@@ -14,16 +18,18 @@ async function testSend() {
                 'x-bot-secret': BOT_SECRET
             },
             body: JSON.stringify({
+                provider_ref: `edu-ia-test-${Date.now()}`,
                 phone: testPhone,
-                message: `🏦 *BANKRDV - CONFIRMATION DE RENDEZ-VOUS*\n\nBonjour *ERIC L*,\n\nVotre rendez-vous a été enregistré avec succès.\n\n📌 *Ticket N° :* BIIC-20260722-TEST\n📍 *Agence :* BIIC – Agence Jericho\n📅 *Date & Heure :* 23/07/2026 à 08:45\n\n📄 *Votre ticket officiel est disponible.* Veuillez le présenter à l'accueil.\n\n_Merci d'utiliser BankRDV._`
+                message: `🎓 *EDU-IA BENIN — Canal de communication*\n\nBonjour !\n\nVotre espace tuteur IA est prêt. Envoyez une question, une note vocale, une photo d'exercice ou un PDF de cours.\n\n_Envoyez AIDE pour les commandes ou STOP pour vous désinscrire._`
             })
         });
 
         const data = await res.json();
-        console.log(`📥 Code HTTP: ${res.status}`);
-        console.log('📥 Réponse du Bot:', data);
+        console.log(`📥 Code HTTP : ${res.status}`);
+        console.log('📥 Réponse :', data);
     } catch (err) {
-        console.error('❌ Erreur:', err.message);
+        console.error('❌ Erreur :', err.message);
+        process.exit(1);
     }
 }
 

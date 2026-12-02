@@ -1,14 +1,16 @@
 {
-  "name": "bankrdv-whatsapp-bot",
-  "version": "2.0.0",
+  "name": "edu-ia-benin-whatsapp-bot",
+  "version": "3.0.0",
   "type": "commonjs",
-  "description": "Bot WhatsApp BankRDV — Baileys (sans navigateur)",
+  "description": "Canal de communication WhatsApp EDU-IA BENIN — multimodal, résilient et sécurisé",
   "main": "index.js",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
-    "start": "node --max-old-space-size=384 --optimize-for-size index.js"
+    "start": "node --max-old-space-size=384 --optimize-for-size index.js",
+    "test": "node --test tests/*.test.js",
+    "check:db": "node check_neondb.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.9",
@@ -16,6 +18,7 @@
     "express": "^4.18.2",
     "pg": "^8.11.3",
     "pino": "^9.0.0",
+    "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0"
   }
 }

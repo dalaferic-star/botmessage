@@ -1,303 +1,76 @@
 const {
     default: makeWASocket,
-    useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    BufferJSON,
-    initAuthCreds,
-    proto,
     Browsers
 } = require('@whiskeysockets/baileys');
 const express = require('express');
 const cors = require('cors');
 const pino = require('pino');
-const path = require('path');
-const fs = require('fs');
-const { Pool } = require('pg');
 const crypto = require('crypto');
+const QRCode = require('qrcode');
 
+const { loadConfig } = require('./src/config');
+const { formatPhoneNumber, extractPhoneFromJid, toWhatsAppJid } = require('./src/phone');
+const {
+    createSecretMiddleware,
+    TtlCache,
+    SlidingWindowRateLimiter,
+    createExpressRateLimitMiddleware,
+    escapeHtml
+} = require('./src/security');
+const {
+    parseIncomingMessage,
+    buildOutgoingPayloads,
+    toBaileysMessageContent
+} = require('./src/media');
+const {
+    initDatabase,
+    useHybridAuthState,
+    OptOutStore,
+    OutboxQueue
+} = require('./src/storage');
+
+const config = loadConfig();
 const app = express();
-const PORT = process.env.PORT || 3000;
-const BOT_SECRET = process.env.WHATSAPP_BOT_SECRET || 'bankrdv_secret_2026';
-const AUTH_DIR = path.join(__dirname, 'auth_info');
-const WEBHOOK_URL = process.env.WHATSAPP_WEBHOOK_URL || '';
+app.set('trust proxy', 1);
 
-// ── Optimisation Express ───────────────────────────────────────────────────
-app.use(cors());
-app.use(express.json({ limit: '8mb' }));
-
-function checkSecret(req, res, next) {
-    const clientSecret = req.headers['x-bot-secret'];
-    const envSecret = process.env.WHATSAPP_BOT_SECRET;
-
-    if (
-        clientSecret === 'bankrdv_secret_2026' ||
-        clientSecret === BOT_SECRET ||
-        clientSecret === envSecret ||
-        !envSecret ||
-        envSecret === ''
-    ) {
-        return next();
-    }
-
-    console.warn(`⚠️ Requête API rejetée (401 Non Autorisé) - x-bot-secret incorrect (Reçu: "${clientSecret || ''}")`);
-    return res.status(401).json({ error: 'Non autorisé' });
-}
-
-// ── Configuration PostgreSQL / NeonDB économe en ressources ────────────────
-function getPgConfig() {
-    const dbUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
-    if (dbUrl) {
-        return {
-            connectionString: dbUrl,
-            ssl: { rejectUnauthorized: false },
-            max: 2, // Maximum 2 connexions pour économiser la RAM et le quota Neon
-            idleTimeoutMillis: 5000, // Fermer les connexions inactives après 5s pour permettre à Neon de dormir
-            connectionTimeoutMillis: 5000 // Échec rapide si la base est inaccessible
-        };
-    }
-
-    const host = process.env.DB_POSTGRESDB_HOST || process.env.PGHOST || process.env.DB_HOST || process.env.NEON_HOST;
-    const user = process.env.DB_POSTGRESDB_USER || process.env.PGUSER || process.env.DB_USER || process.env.DB_USERNAME || process.env.NEON_USER;
-    const password = process.env.DB_POSTGRESDB_PASSWORD || process.env.PGPASSWORD || process.env.DB_PASSWORD || process.env.NEON_PASSWORD;
-    const database = process.env.DB_POSTGRESDB_DATABASE || process.env.PGDATABASE || process.env.DB_DATABASE || process.env.DB_NAME || process.env.NEON_DATABASE;
-    const port = parseInt(process.env.DB_POSTGRESDB_PORT || process.env.PGPORT || process.env.DB_PORT || process.env.NEON_PORT || '5432', 10);
-
-    if (host && user && database) {
-        return {
-            host,
-            user,
-            password,
-            database,
-            port,
-            ssl: { rejectUnauthorized: false },
-            max: 2,
-            idleTimeoutMillis: 5000,
-            connectionTimeoutMillis: 5000
-        };
-    }
-
-    return null;
-}
-
-// ── Type de stockage actif ────────────────────────────────────────────────
-let activeStorageType = 'Initialisation...';
-
-// ── Adaptateur d'authentification Hybride (PostgreSQL + Local Mirror + Cache RAM) ──
-async function useHybridAuthState(sessionId = 'bankrdv_whatsapp') {
-    if (!fs.existsSync(AUTH_DIR)) {
-        fs.mkdirSync(AUTH_DIR, { recursive: true });
-    }
-
-    // 1. Initialiser le stockage local Baileys (filet de sécurité permanent)
-    const localAuthState = await useMultiFileAuthState(AUTH_DIR);
-    const pgConfig = getPgConfig();
-
-    if (!pgConfig) {
-        activeStorageType = 'Stockage local exclusif (auth_info)';
-        console.log('📁 Mode stockage local activé (aucune variable PostgreSQL détectée)');
-        return localAuthState;
-    }
-
-    let pool = null;
-    let dbActive = false;
-    const cache = new Map();
-    const pendingWrites = new Set();
-
-    try {
-        pool = new Pool(pgConfig);
-
-        // Protection anti-crash sur erreur asynchrone du pool PG
-        pool.on('error', (err) => {
-            console.warn('⚠️ Erreur PG Pool (non bloquante):', err.message);
-        });
-
-        // Test de connexion et création de table avec timeout strict
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS whatsapp_sessions (
-                session_id VARCHAR(100) NOT NULL,
-                key_id VARCHAR(255) NOT NULL,
-                data TEXT NOT NULL,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (session_id, key_id)
-            );
-        `);
-
-        // Charger les clés existantes depuis la base de données
-        const res = await pool.query('SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
-        for (const row of res.rows) {
-            try {
-                const parsed = JSON.parse(row.data, BufferJSON.reviver);
-                cache.set(row.key_id, parsed);
-            } catch (e) { }
+// ── Sécurité HTTP : CORS restreint & limites JSON ──────────────────────────
+const corsOptions = {
+    origin(origin, callback) {
+        // Autoriser les appels serveur-à-serveur (sans en-tête Origin)
+        if (!origin) return callback(null, true);
+        if (config.allowedOrigins.includes('*') || config.allowedOrigins.includes(origin)) {
+            return callback(null, true);
         }
+        return callback(new Error(`Origine CORS non autorisée : ${origin}`));
+    },
+    methods: ['GET', 'POST'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-bot-secret']
+};
 
-        dbActive = true;
-        activeStorageType = 'PostgreSQL / NeonDB (avec miroir local)';
-        console.log(`🗄️ Connexion PostgreSQL/NeonDB réussie (${cache.size} clés chargées en mémoire).`);
+app.use(cors(corsOptions));
+app.use(express.json({ limit: config.jsonBodyLimit }));
 
-    } catch (dbErr) {
-        console.error('⚠️ Base de données PostgreSQL indisponible ou quota dépassé :', dbErr.message);
-        console.log('🔄 Basculement automatique et immédiat sur le stockage local (auth_info)...');
-        activeStorageType = 'Stockage local (PostgreSQL indisponible/quota dépassé)';
-        dbActive = false;
-        if (pool) {
-            try { await pool.end(); } catch (e) { }
-            pool = null;
-        }
-        return localAuthState;
-    }
+// Middlewares d'authentification stricts (fail-closed)
+const checkApiSecret = createSecretMiddleware(() => config.botSecret, { allowQuery: false });
+const checkAdminSecret = createSecretMiddleware(() => config.adminSecret, { allowQuery: true });
 
-    const writeData = async (keyId, data) => {
-        cache.set(keyId, data);
+// Limiteurs de débit (API Express & par apprenant)
+const apiRateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: config.apiRateLimitPerMin,
+    windowMs: 60 * 1000
+});
+const userRateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: config.userRateLimitPerMin,
+    windowMs: 60 * 1000
+});
+const apiRateLimitMiddleware = createExpressRateLimitMiddleware(apiRateLimiter);
 
-        // Écriture locale miroir en tâche de fond pour sécurité
-        if (keyId === 'creds') {
-            try {
-                await localAuthState.saveCreds();
-            } catch (e) { }
-        }
+// Caches bornés avec TTL (anti-boucle / déduplication & résolution JID)
+const incomingDedupeCache = new TtlCache({ maxSize: 2500, ttlMs: config.dedupeTtlMs });
+const onWhatsAppCache = new TtlCache({ maxSize: 1000, ttlMs: 60 * 60 * 1000 });
 
-        if (!dbActive || !pool) return;
-
-        const promise = (async () => {
-            try {
-                const value = JSON.stringify(data, BufferJSON.replacer);
-                await pool.query(
-                    `INSERT INTO whatsapp_sessions (session_id, key_id, data, updated_at)
-                     VALUES ($1, $2, $3, NOW())
-                     ON CONFLICT (session_id, key_id)
-                     DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-                    [sessionId, keyId, value]
-                );
-            } catch (e) {
-                console.error(`⚠️ Erreur écriture BD [${keyId}]:`, e.message);
-                if (e.message && e.message.includes('quota')) {
-                    console.warn('⚠️ Quota NeonDB atteint. Désactivation des écritures SQL pour cette session.');
-                    dbActive = false;
-                    activeStorageType = 'Stockage local (Quota NeonDB dépassé)';
-                }
-            }
-        })();
-
-        pendingWrites.add(promise);
-        try {
-            await promise;
-        } finally {
-            pendingWrites.delete(promise);
-        }
-    };
-
-    const deleteData = async (keyId) => {
-        cache.delete(keyId);
-        if (!dbActive || !pool) return;
-
-        const promise = (async () => {
-            try {
-                await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2', [sessionId, keyId]);
-            } catch (e) {
-                console.error(`⚠️ Erreur suppression BD [${keyId}]:`, e.message);
-            }
-        })();
-
-        pendingWrites.add(promise);
-        try {
-            await promise;
-        } finally {
-            pendingWrites.delete(promise);
-        }
-    };
-
-    let creds = cache.get('creds') || localAuthState.state.creds;
-    if (!creds) {
-        creds = initAuthCreds();
-        cache.set('creds', creds);
-    }
-
-    return {
-        state: {
-            creds,
-            keys: {
-                get: async (type, ids) => {
-                    const data = {};
-                    for (const id of ids) {
-                        const keyId = `${type}-${id}`;
-                        let value = cache.get(keyId);
-                        if (!value && dbActive && pool) {
-                            try {
-                                const dbRes = await pool.query(
-                                    'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
-                                    [sessionId, keyId]
-                                );
-                                if (dbRes.rows.length > 0) {
-                                    value = JSON.parse(dbRes.rows[0].data, BufferJSON.reviver);
-                                    cache.set(keyId, value);
-                                }
-                            } catch (err) { }
-                        }
-                        if (type === 'app-state-sync-key' && value) {
-                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                        }
-                        if (value) {
-                            data[id] = value;
-                        }
-                    }
-                    return data;
-                },
-                set: async (data) => {
-                    const tasks = [];
-                    for (const category in data) {
-                        for (const id in data[category]) {
-                            const value = data[category][id];
-                            const keyId = `${category}-${id}`;
-                            if (value) {
-                                tasks.push(writeData(keyId, value));
-                            } else {
-                                tasks.push(deleteData(keyId));
-                            }
-                        }
-                    }
-                    await Promise.all(tasks);
-                }
-            }
-        },
-        saveCreds: async () => {
-            await writeData('creds', creds);
-        },
-        clearState: async () => {
-            cache.clear();
-            if (dbActive && pool) {
-                try {
-                    await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
-                } catch (e) { }
-            }
-            try {
-                if (fs.existsSync(AUTH_DIR)) {
-                    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-                }
-            } catch (e) { }
-            console.log('🗑️ Clés de session réinitialisées (Mémoire + Disque + BD).');
-        },
-        flushPendingWrites: async () => {
-            if (pendingWrites.size > 0) {
-                await Promise.all(Array.from(pendingWrites));
-            }
-        }
-    };
-}
-
-// ── État global du socket ──────────────────────────────────────────────────
-let sock = null;
-let botReady = false;
-let messageQueue = [];
-let isProcessingQueue = false;
-let currentQrCode = null;
-let isShuttingDown = false;
-let authStateInstance = null;
-let reconnectAttempts = 0;
-let reconnectTimer = null;
-
-// ── Cache de retry messages borné (évite les fuites mémoire) ─────────────────
 class BoundedCache {
     constructor(maxSize = 200) {
         this.maxSize = maxSize;
@@ -322,145 +95,169 @@ class BoundedCache {
 }
 const msgRetryCounterCache = new BoundedCache(200);
 
-// ── Cache des résolutions onWhatsApp (évite le probing répété) ─────────────
-const onWhatsAppCache = new Map();
-async function checkOnWhatsAppWithCache(fullNumber) {
-    if (!sock || !botReady) return null;
+// ── État global ────────────────────────────────────────────────────────────
+let sock = null;
+let botReady = false;
+let currentQrCode = null;
+let isShuttingDown = false;
+let authStateInstance = null;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
 
-    const cached = onWhatsAppCache.get(fullNumber);
-    if (cached && (Date.now() - cached.timestamp < 3600000)) { // 1 heure de cache
-        return cached.jid;
-    }
+let dbContext = { pool: null, active: false, status: 'Initialisation...' };
+let optOutStore = null;
+let outboxQueue = null;
+
+// ── Webhook signé HMAC-SHA256 avec timeout strict ──────────────────────────
+async function sendWebhook(payload) {
+    if (!config.webhookUrl) return;
 
     try {
-        // Micro-pause aléatoire (150-400ms) pour éviter les requêtes en rafale
-        await new Promise(r => setTimeout(r, Math.floor(Math.random() * 250) + 150));
-        console.log(`🔍 Vérification du numéro ${fullNumber} sur WhatsApp...`);
-        const [result] = await sock.onWhatsApp(fullNumber);
+        const body = JSON.stringify({
+            app: config.appName,
+            sessionId: config.sessionId,
+            ...payload
+        });
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (config.botSecret) {
+            headers['X-Signature'] = crypto
+                .createHmac('sha256', config.botSecret)
+                .update(body)
+                .digest('hex');
+        }
+
+        const response = await fetch(config.webhookUrl, {
+            method: 'POST',
+            headers,
+            body,
+            signal: AbortSignal.timeout(config.webhookTimeoutMs)
+        });
+
+        if (!response.ok) {
+            console.warn(`⚠️ Webhook HTTP ${response.status} pour event=${payload.event || 'status'}`);
+        }
+    } catch (err) {
+        console.error('❌ Erreur webhook :', err.message);
+    }
+}
+
+// ── Résolution JID (support Bénin 10 chiffres + fallback 8 chiffres) ───────
+async function lookupOnWhatsApp(number) {
+    if (!sock || !botReady || !number) return null;
+
+    const cached = onWhatsAppCache.get(number);
+    if (cached !== undefined) return cached;
+
+    try {
+        const [result] = await sock.onWhatsApp(number);
         if (result?.exists && result?.jid) {
-            onWhatsAppCache.set(fullNumber, { jid: result.jid, timestamp: Date.now() });
-            if (onWhatsAppCache.size > 500) {
-                const oldest = onWhatsAppCache.keys().next().value;
-                onWhatsAppCache.delete(oldest);
-            }
+            onWhatsAppCache.set(number, result.jid);
             return result.jid;
         }
-    } catch (e) {
-        console.warn(`⚠️ Résolution onWhatsApp ignorée: ${e.message}`);
+        onWhatsAppCache.set(number, null);
+    } catch (err) {
+        console.warn(`⚠️ Vérification onWhatsApp ignorée pour ${number} : ${err.message}`);
     }
     return null;
 }
 
-// ── Fonction pour formater le numéro de téléphone (Bénin & International) ─
-function formatPhoneNumber(phone) {
-    let digits = phone.replace(/\D/g, '');
+async function resolveTargetJid(phone, legacyFallback = null) {
+    const primaryJid = await lookupOnWhatsApp(phone);
+    if (primaryJid) return primaryJid;
 
-    if (digits.startsWith('00229')) {
-        digits = digits.slice(5);
-    } else if (digits.startsWith('229')) {
-        digits = digits.slice(3);
-    } else if (digits.startsWith('0')) {
-        digits = digits.slice(1);
+    if (legacyFallback && legacyFallback !== phone) {
+        const legacyJid = await lookupOnWhatsApp(legacyFallback);
+        if (legacyJid) return legacyJid;
     }
 
-    if (digits.length === 8) {
-        const full = '229' + digits;
-        return { full, digits, isValid: true };
-    }
-    if (digits.length === 11 && digits.startsWith('229')) {
-        return { full: digits, digits: digits.slice(3), isValid: true };
-    }
-
-    return { full: null, digits, isValid: false };
+    return toWhatsAppJid(phone);
 }
 
-// ── Simulation de présence humaine avancée (Anti-Ban Meta) ─────────────────
-async function simulateHumanPresence(jid, textContent = null, isMedia = false) {
+// ── Envoi physique d'un job de l'outbox ────────────────────────────────────
+async function deliverOutboxJob(job) {
+    if (!sock || !botReady || !sock.user) {
+        const err = new Error('Bot WhatsApp non connecté');
+        err.code = 'BOT_NOT_CONNECTED';
+        throw err;
+    }
+
+    const targetJid = await resolveTargetJid(job.phone, job.legacyFallback);
+    const messageIds = [];
+
+    for (const item of job.items) {
+        const content = toBaileysMessageContent(item);
+        console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${targetJid}`);
+        const sent = await sock.sendMessage(targetJid, content);
+        if (sent?.key?.id) {
+            messageIds.push(sent.key.id);
+        }
+    }
+
+    return {
+        jid: targetJid,
+        phone: job.phone,
+        messageIds
+    };
+}
+
+// ── Commandes système intégrées (STOP / START / AIDE) ──────────────────────
+const STOP_COMMANDS = new Set(['stop', 'arret', 'arrêt', 'desinscrire', 'désinscrire', 'unsubscribe']);
+const START_COMMANDS = new Set(['start', 'reprendre', 'inscrire', 'activer', 'subscribe']);
+const HELP_COMMANDS = new Set(['aide', 'help', '?']);
+
+async function sendDirectSystemReply(jid, text) {
     if (!sock || !botReady) return;
-
     try {
-        // 1. Passage en ligne pour ce contact
-        await sock.sendPresenceUpdate('available', jid);
-
-        let typingDuration = 2000;
-        if (isMedia) {
-            // Simulation du temps de sélection / attachement d'un document (2.2s à 4.2s)
-            typingDuration = Math.floor(Math.random() * 2000) + 2200;
-        } else if (textContent) {
-            const length = textContent.length;
-            // Vitesse moyenne de frappe humaine (~35ms par caractère) + variation aléatoire (jitter)
-            const baseTime = Math.min(Math.max(length * 35, 1800), 5500);
-            const jitter = (Math.random() - 0.5) * 800; // ±400ms de variation
-            typingDuration = Math.floor(baseTime + jitter);
-        }
-
-        // 2. Affichage réaliste de l'état "en train d'écrire..."
-        await sock.sendPresenceUpdate('composing', jid);
-        await new Promise(resolve => setTimeout(resolve, typingDuration));
-
-        // 3. Brève pause naturelle avant l'envoi physique du message (250 à 450ms)
-        await sock.sendPresenceUpdate('paused', jid);
-        await new Promise(resolve => setTimeout(resolve, Math.floor(Math.random() * 200) + 250));
-
-    } catch (e) {
-        // Les erreurs de présence ne doivent jamais bloquer l'envoi
+        await sock.sendMessage(jid, { text });
+    } catch (err) {
+        console.warn(`⚠️ Réponse système non envoyée à ${jid} :`, err.message);
     }
 }
 
-// ── Traitement séquentiel de la file d'attente avec tempo humain ────────────
-async function processMessageQueue() {
-    if (isProcessingQueue || messageQueue.length === 0) {
-        return;
+async function handleSystemCommand(normalizedText, remoteJid, senderPhone) {
+    if (STOP_COMMANDS.has(normalizedText)) {
+        await optOutStore.optOut(senderPhone, 'user_stop');
+        await sendDirectSystemReply(
+            remoteJid,
+            `✅ Vous êtes désinscrit(e) des notifications de *${config.appName}*.\n\nEnvoyez *START* à tout moment pour réactiver le service.`
+        );
+        sendWebhook({
+            event: 'opt_out',
+            from: remoteJid,
+            phone: senderPhone,
+            timestamp: Math.floor(Date.now() / 1000)
+        }).catch(() => { });
+        return true;
     }
 
-    isProcessingQueue = true;
-
-    while (messageQueue.length > 0) {
-        const task = messageQueue.shift();
-        try {
-            await task();
-        } catch (error) {
-            console.error('❌ Erreur envoi message en file d\'attente:', error?.message || error);
-        }
-
-        // Intervalle humain aléatoire entre 2 envois successifs (1.8s à 3.5s)
-        // Évite le comportement "rafale robotique" détecté par les algorithmes Meta
-        const interMessageDelay = Math.floor(Math.random() * 1700) + 1800;
-        await new Promise(resolve => setTimeout(resolve, interMessageDelay));
+    if (START_COMMANDS.has(normalizedText)) {
+        await optOutStore.optIn(senderPhone);
+        await sendDirectSystemReply(
+            remoteJid,
+            `🎓 Bienvenue sur *${config.appName}* !\n\nVotre abonnement est actif. Posez votre question par texte, note vocale, photo d'exercice ou document PDF.\n\nEnvoyez *AIDE* pour voir les options ou *STOP* pour vous désinscrire.`
+        );
+        sendWebhook({
+            event: 'opt_in',
+            from: remoteJid,
+            phone: senderPhone,
+            timestamp: Math.floor(Date.now() / 1000)
+        }).catch(() => { });
+        return true;
     }
 
-    isProcessingQueue = false;
+    if (HELP_COMMANDS.has(normalizedText)) {
+        await sendDirectSystemReply(
+            remoteJid,
+            `📚 *Aide — ${config.appName}*\n\nVous pouvez interagir avec votre tuteur IA de plusieurs façons :\n1. *Texte* : posez directement votre question de cours.\n2. *Note vocale* : envoyez un message vocal pour une explication.\n3. *Photo d'exercice* : envoyez une image claire de votre cahier ou devoir.\n4. *Document PDF* : envoyez une fiche ou un sujet d'examen.\n\nCommandes utiles :\n• *AIDE* : afficher ce menu\n• *STOP* : suspendre les messages\n• *START* : réactiver le service`
+        );
+        return true;
+    }
+
+    return false;
 }
 
-async function sendMessageWithQueue(jid, content, options = {}) {
-    return new Promise((resolve, reject) => {
-        messageQueue.push(async () => {
-            try {
-                if (!sock || !botReady || !sock.user) {
-                    throw new Error('Bot non connecté');
-                }
-
-                const isMedia = Boolean(content.document || content.image || content.video);
-                const textContent = content.text || (typeof content === 'string' ? content : null);
-
-                // Simulation de frappe / préparation humaine
-                await simulateHumanPresence(jid, textContent, isMedia);
-
-                console.log(`📤 Transmission WhatsApp à ${jid} (${isMedia ? 'Document' : 'Texte'})`);
-                const result = await sock.sendMessage(jid, content, options);
-                console.log(`✅ Message acheminé à ${jid}`);
-                resolve(result);
-            } catch (error) {
-                console.error(`❌ Erreur d'envoi à ${jid}:`, error.message);
-                reject(error);
-            }
-        });
-
-        processMessageQueue();
-    });
-}
-
-// ── Reconnexion avec backoff exponentiel ─────────────────────────────────
+// ── Reconnexion avec backoff exponentiel ───────────────────────────────────
 function scheduleReconnect(isLogout = false) {
     if (isShuttingDown) return;
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -478,12 +275,14 @@ function scheduleReconnect(isLogout = false) {
     reconnectTimer = setTimeout(connectToWhatsApp, delay);
 }
 
-// ── Connexion / reconnexion socket WhatsApp ──────────────────────────────
+// ── Connexion socket WhatsApp ──────────────────────────────────────────────
 async function connectToWhatsApp() {
     if (isShuttingDown) return;
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
 
-    // Nettoyage strict de l'ancien socket pour libérer la RAM
     if (sock) {
         try {
             sock.ev.removeAllListeners();
@@ -492,78 +291,69 @@ async function connectToWhatsApp() {
         sock = null;
     }
 
-    try {
-        authStateInstance = await useHybridAuthState('bankrdv_whatsapp');
-    } catch (authErr) {
-        console.error('⚠️ Erreur lors de l\'initialisation de l\'auth:', authErr.message);
-        if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
-        authStateInstance = await useMultiFileAuthState(AUTH_DIR);
-    }
+    authStateInstance = await useHybridAuthState({
+        sessionId: config.sessionId,
+        authDir: config.authDir,
+        dbContext
+    });
 
     const { state, saveCreds, clearState } = authStateInstance;
 
     if (state.creds) {
-        const hasIdentity = state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId;
-        console.log(`🔍 État de session: ${hasIdentity ? 'Identité WhatsApp active' : 'Session vierge (QR code requis)'}`);
+        const hasIdentity = Boolean(state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId);
+        console.log(`🔍 Session "${config.sessionId}" : ${hasIdentity ? 'identité active' : 'session vierge (QR requis)'}`);
     }
 
     let version = [2, 3000, 1015901307];
     try {
         const vInfo = await fetchLatestBaileysVersion();
-        if (vInfo && vInfo.version) version = vInfo.version;
+        if (vInfo?.version) version = vInfo.version;
     } catch (e) {
-        console.log('ℹ️ Version Baileys locale par défaut utilisée.');
+        console.log('ℹ️ Version Baileys par défaut utilisée.');
     }
 
-    console.log(`🔌 Initialisation WhatsApp Socket (v${version.join('.')})...`);
+    console.log(`🔌 Initialisation socket ${config.appName} (v${version.join('.')})...`);
 
     sock = makeWASocket({
         version,
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
-        browser: Browsers.macOS('Desktop'), // Signature officielle stable WhatsApp Desktop
+        browser: Browsers.macOS('Desktop'),
         connectTimeoutMs: 30_000,
         defaultQueryTimeoutMs: 30_000,
         retryRequestDelayMs: 2500,
-        markOnlineOnConnect: false, // Évite le statut "En ligne 24h/24" qui alerte les filtres Meta
+        markOnlineOnConnect: false,
         keepAliveIntervalMs: 25_000,
-        syncFullHistory: false, // CRITIQUE pour économiser la RAM
-        shouldIgnoreJid: (jid) => {
-            // Ignorer les statuts/stories et les broadcasts pour préserver 100% de la RAM
-            if (!jid) return false;
-            return jid === 'status@broadcast' || jid.endsWith('@broadcast');
-        },
+        syncFullHistory: false,
+        shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
         msgRetryCounterCache,
         getMessage: async () => undefined
     });
 
-    // ── Gestionnaire de connexion ──
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
         if (isShuttingDown) return;
 
         if (qr) {
             currentQrCode = qr;
-            const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' + encodeURIComponent(qr);
-            console.log('\n══════════════════════════════════════');
-            console.log('📱 SCANNER LE QR CODE VIA :');
-            console.log(qrUrl);
-            console.log('══════════════════════════════════════\n');
+            console.log(`📱 Nouveau QR Code prêt pour ${config.appName} — ouvrez la route protégée /qr pour scanner.`);
         }
 
         if (connection === 'open') {
             botReady = true;
             currentQrCode = null;
             reconnectAttempts = 0;
-            console.log('✅ Bot WhatsApp PRÊT et CONNECTÉ !');
-            processMessageQueue();
+            console.log(`✅ ${config.appName} WhatsApp connecté et opérationnel.`);
+            outboxQueue.resume();
         }
 
         if (connection === 'close') {
             botReady = false;
+            outboxQueue.pause();
+
             if (isShuttingDown) {
-                console.log('🛑 Connexion fermée suite à l\'arrêt du conteneur.');
+                console.log('🛑 Connexion fermée suite à l\'arrêt propre.');
                 return;
             }
 
@@ -582,12 +372,12 @@ async function connectToWhatsApp() {
             );
 
             if (isReplaced) {
-                console.log('⚠️ Connexion remplacée par une autre instance. Pas de reconnexion.');
+                console.log('⚠️ Connexion remplacée par une autre instance. Arrêt de la reconnexion automatique.');
                 return;
             }
 
             if (isExplicitLogout) {
-                console.log('⚠️ Session WhatsApp déconnectée (code:', code, '). Nettoyage de l\'état...');
+                console.log(`⚠️ Session déconnectée (code: ${code}). Réinitialisation de l'état...`);
                 if (clearState) {
                     await clearState();
                 }
@@ -599,70 +389,101 @@ async function connectToWhatsApp() {
         }
     });
 
-    // ── Gestionnaire des messages entrants & accusés de lecture humains ─────
-    // CRITIQUE ANTI-BAN : Un compte qui ne lit jamais ses messages entrants est catégorisé en bot spammeur par Meta.
+    // ── Messages entrants multimodaux avec déduplication, opt-out et rate-limit ──
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
-            // Ignorer nos propres messages ou les diffusions
-            if (msg.key.fromMe || !msg.key.remoteJid || msg.key.remoteJid.endsWith('@broadcast')) {
+            const remoteJid = msg?.key?.remoteJid;
+            const messageId = msg?.key?.id;
+
+            if (!remoteJid || msg.key.fromMe || remoteJid.endsWith('@broadcast') || remoteJid === 'status@broadcast') {
                 continue;
             }
 
-            const remoteJid = msg.key.remoteJid;
-            console.log(`📩 Message entrant reçu de ${remoteJid}`);
+            // 1. Déduplication anti-boucle par messageId
+            if (messageId) {
+                if (incomingDedupeCache.has(messageId)) {
+                    continue;
+                }
+                incomingDedupeCache.set(messageId, true);
+            }
 
-            // 1. Simulation de lecture humaine avec délai aléatoire réaliste (1.8s à 3.8s)
-            const readDelay = Math.floor(Math.random() * 2000) + 1800;
-            setTimeout(async () => {
-                try {
-                    if (sock && botReady) {
-                        // Marquer comme lu (deux coches bleues)
-                        await sock.readMessages([msg.key]);
-                        // Passage bref en ligne pour ce contact
-                        await sock.sendPresenceUpdate('available', remoteJid);
-                    }
-                } catch (e) { }
-            }, readDelay);
+            const senderPhone = extractPhoneFromJid(remoteJid);
 
-            // 2. Transmission de la réponse du client au webhook BankRDV
-            if (WEBHOOK_URL) {
-                const messageText = msg.message?.conversation ||
-                    msg.message?.extendedTextMessage?.text ||
-                    msg.message?.imageMessage?.caption ||
-                    '';
+            // 2. Parsing multimodal (texte, note vocale/audio, image, PDF/document, réponse interactive)
+            const parsed = await parseIncomingMessage(msg, sock, {
+                enableMediaDownload: config.enableMediaDownload,
+                maxMediaBytes: config.maxMediaBytes
+            });
 
+            if (parsed.messageType === 'unknown' && !parsed.text && !parsed.media) {
+                continue;
+            }
+
+            const normalizedCmd = (parsed.text || '').trim().toLowerCase();
+
+            // 3. Commandes système (STOP / START / AIDE)
+            if (normalizedCmd && await handleSystemCommand(normalizedCmd, remoteJid, senderPhone)) {
+                continue;
+            }
+
+            // 4. Ignorer les utilisateurs désinscrits tant qu'ils n'ont pas renvoyé START
+            if (optOutStore.isOptedOut(senderPhone)) {
+                continue;
+            }
+
+            // 5. Limitation de débit par apprenant (qualité de service & anti-boucle)
+            const rateResult = userRateLimiter.check(senderPhone || remoteJid);
+            if (!rateResult.allowed) {
+                console.warn(`⏱️ Quota par minute atteint pour ${senderPhone} (retry dans ${rateResult.retryAfterSec}s).`);
+                if (rateResult.shouldNotify) {
+                    await sendDirectSystemReply(
+                        remoteJid,
+                        `⏳ Vous avez envoyé plusieurs messages rapidement. Merci de patienter ${rateResult.retryAfterSec} seconde(s) avant votre prochaine question à *${config.appName}*.`
+                    );
+                }
+                continue;
+            }
+
+            console.log(`📩 [${config.appName}] Message entrant (${parsed.messageType}) de ${senderPhone}`);
+
+            // 6. Transmission au backend IA EDU-IA BENIN
+            if (config.webhookUrl) {
                 sendWebhook({
                     event: 'message_received',
+                    messageId: messageId || null,
                     from: remoteJid,
+                    phone: senderPhone,
                     pushName: msg.pushName || '',
-                    text: messageText,
+                    messageType: parsed.messageType,
+                    text: parsed.text,
+                    interactive: parsed.interactive,
+                    media: parsed.media,
                     timestamp: msg.messageTimestamp
                 }).catch(() => { });
             }
         }
     });
 
-    // ── Sauvegarde des credentials ──
     sock.ev.on('creds.update', async () => {
         try {
             await saveCreds();
         } catch (err) {
-            console.error('⚠️ Erreur sauvegarde creds:', err.message);
+            console.error('⚠️ Erreur sauvegarde creds :', err.message);
         }
     });
 
     sock.ev.on('error', (error) => {
-        console.error('❌ Erreur socket WhatsApp (non fatale):', error?.message || error);
+        console.error('❌ Erreur socket WhatsApp (non fatale) :', error?.message || error);
     });
 }
 
-// ── Gestion propre de l'arrêt ──────────────────────────────────────────────
+// ── Arrêt propre ───────────────────────────────────────────────────────────
 function handleShutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    console.log(`🛑 ${signal} reçu — arrêt propre du bot WhatsApp...`);
+    console.log(`🛑 ${signal} reçu — arrêt propre de ${config.appName}...`);
 
     const forceExitTimer = setTimeout(() => {
         console.log('⚠️ Arrêt forcé après timeout de 8s.');
@@ -670,7 +491,14 @@ function handleShutdown(signal) {
     }, 8000);
     forceExitTimer.unref();
 
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    if (outboxQueue) {
+        outboxQueue.pause();
+    }
 
     const shutdownAsync = async () => {
         if (authStateInstance?.saveCreds) {
@@ -692,12 +520,18 @@ function handleShutdown(signal) {
             } catch (e) { }
         }
 
+        if (dbContext?.pool) {
+            try {
+                await dbContext.pool.end();
+            } catch (e) { }
+        }
+
         console.log('🏁 Arrêt propre terminé.');
         process.exit(0);
     };
 
     shutdownAsync().catch((err) => {
-        console.error('❌ Erreur lors de l\'arrêt:', err.message);
+        console.error('❌ Erreur lors de l\'arrêt :', err.message);
         process.exit(0);
     });
 }
@@ -705,162 +539,152 @@ function handleShutdown(signal) {
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 
-async function sendWebhook(payload) {
-    if (!WEBHOOK_URL) return;
-
-    try {
-        const body = JSON.stringify(payload);
-        const signature = crypto
-            .createHmac('sha256', BOT_SECRET)
-            .update(body)
-            .digest('hex');
-
-        await fetch(WEBHOOK_URL, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Signature': signature
-            },
-            body
-        });
-    } catch (err) {
-        console.error('❌ Erreur webhook:', err.message);
-    }
-}
-
 // ── Routes Express ─────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.send('Bot WhatsApp BankRDV opérationnel. Rendez-vous sur /qr ou /health.'));
+app.get('/', (req, res) => {
+    res.json({
+        service: config.appName,
+        status: 'online',
+        endpoints: {
+            health: '/health',
+            qr: '/qr (protégé)',
+            sendMessage: 'POST /api/send-message (protégé)'
+        }
+    });
+});
 
 app.get('/health', (req, res) => {
     const mem = process.memoryUsage();
     res.json({
         status: 'ok',
+        app: config.appName,
+        sessionId: config.sessionId,
         whatsapp: (botReady && sock && sock.user) ? 'connecté' : (currentQrCode ? 'en_attente_QR' : 'deconnecté'),
-        storage: activeStorageType,
-        uptime: Math.floor(process.uptime()) + 's',
+        storage: dbContext.status,
+        uptime: `${Math.floor(process.uptime())}s`,
         memory: {
             rss: `${Math.round(mem.rss / 1024 / 1024)} MB`,
             heapUsed: `${Math.round(mem.heapUsed / 1024 / 1024)} MB`,
             heapTotal: `${Math.round(mem.heapTotal / 1024 / 1024)} MB`
         },
-        queueLength: messageQueue.length,
-        antiBanFeatures: {
-            humanTypingSimulation: 'dynamique (35ms/char + jitter)',
-            readReceipts: 'activés avec délai aléatoire (1.8s - 3.8s)',
-            interMessageJitter: '1.8s - 3.5s',
-            onWhatsAppCache: `${onWhatsAppCache.size} numéros en cache`
+        queueLength: outboxQueue ? outboxQueue.length : 0,
+        optOutCount: optOutStore ? optOutStore.size : 0,
+        capabilities: {
+            multimodal: ['text', 'voice_note', 'audio', 'image', 'document', 'interactive'],
+            benin10Digits: true,
+            asyncOutbox: true,
+            messageDeduplication: true,
+            userRateLimitPerMin: config.userRateLimitPerMin
         }
     });
 });
 
-// Route QR Code en direct
-app.get('/qr', (req, res) => {
+// Route QR Code protégée avec génération locale (sans service externe)
+app.get('/qr', checkAdminSecret, async (req, res) => {
+    const safeAppName = escapeHtml(config.appName);
+    const safeStorage = escapeHtml(dbContext.status);
+    const querySecret = typeof req.query?.secret === 'string' ? encodeURIComponent(req.query.secret) : '';
+    const resetAction = querySecret ? `/reset-session?secret=${querySecret}` : '/reset-session';
+
     if (botReady && sock && sock.user) {
-        return res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <title>WhatsApp Bot - Statut</title>
-                <style>
-                    body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
-                    .badge { display: inline-block; padding: 6px 14px; border-radius: 9999px; background: #dcfce7; color: #15803d; font-weight: 700; font-size: 14px; margin-bottom: 15px; }
-                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <span class="badge">● Opérationnel & Protection Anti-Ban</span>
-                    <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
-                    <h2 style="color: #059669; margin: 0 0 10px 0;">Bot WhatsApp Connecté !</h2>
-                    <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le bot est actif avec simulation de présence humaine (frappe dynamique, tempo aléatoire et lecture automatique des réponses).</p>
-                    <p style="color: #64748b; font-size: 13px;">Stockage actif : <b>${activeStorageType}</b></p>
-                    <a href="/reset-session" class="btn-danger" onclick="return confirm('Voulez-vous vraiment réinitialiser la session WhatsApp ?');">🔄 Réinitialiser la Session</a>
-                </div>
-            </body>
-            </html>
-        `);
+        return res.send(`<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>${safeAppName} — Statut WhatsApp</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
+        .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
+        .badge { display: inline-block; padding: 6px 14px; border-radius: 9999px; background: #dcfce7; color: #15803d; font-weight: 700; font-size: 14px; margin-bottom: 15px; }
+        .btn-danger { margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; border: none; border-radius: 10px; font-weight: 700; font-size: 14px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <span class="badge">● Canal ${safeAppName} Opérationnel</span>
+        <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
+        <h2 style="color: #059669; margin: 0 0 10px 0;">WhatsApp Connecté</h2>
+        <p style="color: #475569; font-size: 15px; line-height: 1.5;">Le canal multimodal (texte, notes vocales, images, PDF) est actif.</p>
+        <p style="color: #64748b; font-size: 13px;">Stockage : <b>${safeStorage}</b></p>
+        <form method="POST" action="${resetAction}" onsubmit="return confirm('Voulez-vous vraiment réinitialiser la session WhatsApp ?');">
+            <button type="submit" class="btn-danger">🔄 Réinitialiser la session</button>
+        </form>
+    </div>
+</body>
+</html>`);
     }
 
     if (!currentQrCode) {
-        return res.send(`
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <title>WhatsApp Bot - Initialisation</title>
-                <meta http-equiv="refresh" content="4">
-                <style>
-                    body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
-                    .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
-                    .btn-danger { display: inline-block; margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px; }
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <div style="font-size: 48px; margin-bottom: 16px;">⏳</div>
-                    <h2 style="color: #2563eb; margin: 0 0 10px 0;">Génération du QR Code...</h2>
-                    <p style="color: #475569; font-size: 15px;">Chargement du QR code. Cette page s'actualise automatiquement.</p>
-                    <a href="/reset-session" class="btn-danger">🔄 Forcer la Réinitialisation</a>
-                </div>
-            </body>
-            </html>
-        `);
+        return res.send(`<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="refresh" content="4">
+    <title>${safeAppName} — Initialisation</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 40px 20px; background: #f8fafc; color: #0f172a; }
+        .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
+        .btn-danger { margin-top: 20px; padding: 12px 24px; background: #dc2626; color: #ffffff; border: none; border-radius: 10px; font-weight: 700; font-size: 14px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div style="font-size: 48px; margin-bottom: 16px;">⏳</div>
+        <h2 style="color: #2563eb; margin: 0 0 10px 0;">Génération du QR Code...</h2>
+        <p style="color: #475569; font-size: 15px;">Initialisation de la session <b>${safeAppName}</b>. Actualisation automatique...</p>
+        <form method="POST" action="${resetAction}">
+            <button type="submit" class="btn-danger">🔄 Forcer la réinitialisation</button>
+        </form>
+    </div>
+</body>
+</html>`);
     }
 
-    const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=360x360&data=' + encodeURIComponent(currentQrCode);
-    res.send(`
-        <!DOCTYPE html>
-        <html lang="fr">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Scanner QR Code WhatsApp</title>
-            <style>
-                body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 30px 16px; background: #f8fafc; color: #0f172a; }
-                .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 24px; border-radius: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; }
-                .qr-box { margin: 20px auto; padding: 16px; background: #ffffff; border: 2px dashed #2563eb; border-radius: 16px; display: inline-block; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h1 style="font-size: 22px; font-weight: 800; margin: 0 0 8px 0; color: #0f172a;">📱 Scanner le QR Code WhatsApp</h1>
-                <p style="color: #475569; font-size: 14px; margin-bottom: 16px; line-height: 1.4;">
-                    1. Ouvrez <b>WhatsApp</b> sur votre téléphone<br>
-                    2. Allez dans <b>Appareils connectés</b> > <b>Connecter un appareil</b><br>
-                    3. Scannez le QR Code ci-dessous :
-                </p>
-                <div class="qr-box">
-                    <img src="${qrUrl}" alt="QR Code WhatsApp" width="320" height="320" style="display:block;" />
-                </div>
-                <p style="color: #059669; font-size: 13px; font-weight: 700; margin-top: 10px;">
-                    ⚡ Synchronisation automatique dès la détection du scan.
-                </p>
-                <script>
-                    setInterval(async () => {
-                        try {
-                            const res = await fetch('/health');
-                            const data = await res.json();
-                            if (data.whatsapp === 'connecté') {
-                                location.reload();
-                            }
-                        } catch(e) {}
-                    }, 3000);
-                </script>
-            </div>
-        </body>
-        </html>
-    `);
+    const qrDataUrl = await QRCode.toDataURL(currentQrCode, { width: 320, margin: 2 });
+    return res.send(`<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>${safeAppName} — Scanner le QR Code</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 30px 16px; background: #f8fafc; color: #0f172a; }
+        .card { max-width: 480px; margin: 0 auto; background: #ffffff; padding: 24px; border-radius: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; }
+        .qr-box { margin: 20px auto; padding: 16px; background: #ffffff; border: 2px dashed #2563eb; border-radius: 16px; display: inline-block; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1 style="font-size: 22px; font-weight: 800; margin: 0 0 8px 0;">📱 ${safeAppName} — Connexion WhatsApp</h1>
+        <p style="color: #475569; font-size: 14px; margin-bottom: 16px; line-height: 1.4;">
+            1. Ouvrez <b>WhatsApp</b> sur votre téléphone<br>
+            2. Allez dans <b>Appareils connectés</b> &gt; <b>Connecter un appareil</b><br>
+            3. Scannez ce QR Code généré localement :
+        </p>
+        <div class="qr-box">
+            <img src="${qrDataUrl}" alt="QR Code WhatsApp" width="320" height="320" style="display:block;" />
+        </div>
+        <script>
+            setInterval(async () => {
+                try {
+                    const r = await fetch('/health');
+                    const d = await r.json();
+                    if (d.whatsapp === 'connecté') location.reload();
+                } catch (e) {}
+            }, 3000);
+        </script>
+    </div>
+</body>
+</html>`);
 });
 
-// Réinitialisation de session
-app.get('/reset-session', async (req, res) => {
-    console.log('🔄 Réinitialisation de session en cours...');
+// Réinitialisation de session strictement en POST et authentifiée
+app.post('/reset-session', checkAdminSecret, async (req, res) => {
+    console.log(`🔄 Réinitialisation de session demandée pour ${config.sessionId}...`);
     botReady = false;
     currentQrCode = null;
+    if (outboxQueue) outboxQueue.pause();
 
     if (sock) {
         try {
@@ -878,148 +702,191 @@ app.get('/reset-session', async (req, res) => {
 
     setTimeout(connectToWhatsApp, 1500);
 
-    return res.send(`
-        <!DOCTYPE html>
-        <html lang="fr">
-        <head>
-            <meta charset="UTF-8">
-            <meta http-equiv="refresh" content="3;url=/qr">
-            <title>Réinitialisation...</title>
-            <style>
-                body { font-family: system-ui, sans-serif; text-align: center; padding: 50px 20px; background: #f8fafc; color: #0f172a; }
-                .card { max-width: 420px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 16px; border: 1px solid #e2e8f0; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2 style="color: #2563eb;">🔄 Session Réinitialisée !</h2>
-                <p>Purge des clés effectuée. Préparation d'un nouveau QR Code...</p>
-                <p style="color: #64748b;">Redirection dans 3 secondes...</p>
-            </div>
-        </body>
-        </html>
-    `);
+    if (req.accepts('html') && !req.is('application/json')) {
+        const querySecret = typeof req.query?.secret === 'string' ? `?secret=${encodeURIComponent(req.query.secret)}` : '';
+        return res.redirect(`/qr${querySecret}`);
+    }
+
+    return res.json({ success: true, message: 'Session réinitialisée. Un nouveau QR Code est en cours de génération.' });
 });
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-// ── Envoi de messages API ──────────────────────────────────────────────────
-app.post('/api/send-message', checkSecret, async (req, res) => {
-    let provider_ref = null;
-
+// ── API d'envoi asynchrone & multimodale ───────────────────────────────────
+app.post('/api/send-message', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
     try {
-        const {
-            provider_ref: ref,
-            phone,
-            message,
-            pdfBase64,
-            pdfName
-        } = req.body;
-
-        provider_ref = ref;
+        const { provider_ref: providerRef, phone, sync } = req.body || {};
 
         if (!phone) {
             return res.status(400).json({ error: 'phone requis' });
-        }
-
-        if (!message && !pdfBase64) {
-            return res.status(400).json({ error: 'message ou pdfBase64 requis' });
-        }
-
-        if (!sock || !botReady || !sock.user) {
-            return res.status(503).json({ error: 'Bot WhatsApp non connecté' });
         }
 
         const formatted = formatPhoneNumber(phone);
         if (!formatted.isValid) {
             return res.status(400).json({
                 error: 'Format de numéro invalide',
-                details: `Le numéro ${phone} n'est pas valide. Attendu : 8 chiffres après l'indicatif 229.`
+                details: formatted.error
             });
         }
 
-        // Résolution via cache / interrogation onWhatsApp avec protection anti-probing
-        let targetJid = `${formatted.full}@s.whatsapp.net`;
-        const resolvedJid = await checkOnWhatsAppWithCache(formatted.full);
-        if (resolvedJid) {
-            targetJid = resolvedJid;
-        }
-
-        console.log(`📱 Livraison programmée vers: ${targetJid}`);
-
-        // Envoi du message texte avec présence humaine
-        if (message && message.trim()) {
-            await sendMessageWithQueue(targetJid, { text: message.trim() });
-        }
-
-        // Envoi du PDF si présent avec délai de document
-        if (pdfBase64 && pdfName) {
-            const buffer = Buffer.from(pdfBase64, 'base64');
-            await sendMessageWithQueue(targetJid, {
-                document: buffer,
-                mimetype: 'application/pdf',
-                fileName: pdfName
-            });
-        }
-
-        if (provider_ref) {
-            await sendWebhook({
-                provider_ref,
-                status: 'sent',
+        if (optOutStore && optOutStore.isOptedOut(formatted.full)) {
+            return res.status(403).json({
+                error: 'Destinataire désinscrit (STOP)',
                 phone: formatted.full
             });
         }
 
-        return res.json({
-            success: true,
-            phone: formatted.full,
-            jid: targetJid,
-            message: 'Message transmis à WhatsApp avec succès'
-        });
-
-    } catch (err) {
-        console.error('❌ Erreur envoi WhatsApp :', err.message);
-
-        if (provider_ref) {
-            await sendWebhook({
-                provider_ref,
-                status: 'failed',
-                error: err.message
+        const items = buildOutgoingPayloads(req.body || {});
+        if (items.length === 0) {
+            return res.status(400).json({
+                error: 'Contenu requis (message, text, interactive, pdfBase64+pdfName ou media)'
             });
         }
 
-        return res.status(500).json({
-            error: err.message
+        const wantSync = sync === true || req.query?.sync === 'true';
+        if (wantSync && (!sock || !botReady || !sock.user)) {
+            return res.status(503).json({ error: 'Bot WhatsApp non connecté' });
+        }
+
+        const { duplicate, job } = await outboxQueue.enqueue({
+            providerRef: providerRef ? String(providerRef) : null,
+            phone: formatted.full,
+            legacyFallback: formatted.legacyFallback,
+            items
         });
+
+        if (duplicate) {
+            return res.status(200).json({
+                success: true,
+                duplicate: true,
+                jobId: job.id,
+                status: job.status,
+                phone: formatted.full,
+                message: 'Requête déjà traitée ou en file d\'attente (idempotence provider_ref)'
+            });
+        }
+
+        if (wantSync) {
+            const delivery = await outboxQueue.waitForJob(job.id);
+            return res.status(200).json({
+                success: true,
+                jobId: job.id,
+                status: 'sent',
+                phone: formatted.full,
+                normalizedFromLegacy: formatted.normalizedFromLegacy,
+                jid: delivery.jid,
+                messageIds: delivery.messageIds,
+                message: 'Message transmis à WhatsApp avec succès'
+            });
+        }
+
+        return res.status(202).json({
+            success: true,
+            jobId: job.id,
+            status: 'queued',
+            phone: formatted.full,
+            normalizedFromLegacy: formatted.normalizedFromLegacy,
+            itemsCount: items.length,
+            queueLength: outboxQueue.length,
+            message: 'Message mis en file d\'attente pour livraison asynchrone'
+        });
+    } catch (err) {
+        console.error('❌ Erreur /api/send-message :', err.message);
+        return res.status(500).json({ error: err.message });
     }
 });
 
-// ── Démarrage du serveur ───────────────────────────────────────────────────
-app.listen(PORT, () => {
-    console.log(`🚀 BankRDV WhatsApp Bot — port ${PORT}`);
-
-    // Anti-veille Render économe (toutes les 9 minutes)
-    const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
-    const keepAliveEnabled = process.env.ENABLE_KEEP_ALIVE !== 'false';
-
-    if (RENDER_URL && keepAliveEnabled) {
-        const KEEP_ALIVE_INTERVAL = 9 * 60 * 1000; // 9 minutes
-        setInterval(() => {
-            if (isShuttingDown) return;
-            fetch(`${RENDER_URL}/health`)
-                .then(r => {
-                    if (r.ok) console.log(`💓 Keep-alive ping OK (${new Date().toISOString()})`);
-                })
-                .catch(() => { });
-        }, KEEP_ALIVE_INTERVAL);
-        console.log(`💓 Anti-veille Render activé : self-ping toutes les 9 min vers ${RENDER_URL}/health`);
-    } else {
-        console.log('ℹ️ Anti-veille réseau externe désactivé.');
+// Gestion explicite des préférences opt-out / opt-in côté backend EDU-IA BENIN
+app.post('/api/opt-out', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
+    const formatted = formatPhoneNumber(req.body?.phone);
+    if (!formatted.isValid) {
+        return res.status(400).json({ error: 'Format de numéro invalide', details: formatted.error });
     }
+    await optOutStore.optOut(formatted.full, req.body?.reason || 'api_opt_out');
+    return res.json({ success: true, phone: formatted.full, optedOut: true });
 });
 
-// Démarrage résilient
-connectToWhatsApp().catch(e => {
-    console.error('⚠️ Avertissement lors du démarrage initial:', e.message);
-    scheduleReconnect(false);
+app.post('/api/opt-in', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
+    const formatted = formatPhoneNumber(req.body?.phone);
+    if (!formatted.isValid) {
+        return res.status(400).json({ error: 'Format de numéro invalide', details: formatted.error });
+    }
+    await optOutStore.optIn(formatted.full);
+    return res.json({ success: true, phone: formatted.full, optedOut: false });
 });
+
+// Gestionnaire d'erreurs Express (dont erreurs CORS)
+app.use((err, req, res, next) => {
+    if (err?.message?.startsWith('Origine CORS non autorisée')) {
+        return res.status(403).json({ error: err.message });
+    }
+    console.error('❌ Erreur Express :', err?.message || err);
+    return res.status(500).json({ error: 'Erreur interne du serveur' });
+});
+
+// ── Séquence de démarrage ──────────────────────────────────────────────────
+async function bootstrap() {
+    if (!config.botSecret) {
+        console.warn('⚠️ ATTENTION : WHATSAPP_BOT_SECRET n\'est pas défini. Les routes /api/* et /qr refuseront les requêtes (503) jusqu\'à sa configuration.');
+    }
+
+    dbContext = await initDatabase(config.pgConfig);
+    console.log(`🗄️ Stockage : ${dbContext.status}`);
+
+    optOutStore = new OptOutStore({ sessionId: config.sessionId, dbContext });
+    await optOutStore.init();
+
+    outboxQueue = new OutboxQueue({
+        sessionId: config.sessionId,
+        dbContext,
+        sendIntervalMs: config.sendIntervalMs,
+        maxRetries: config.maxQueueRetries,
+        sender: deliverOutboxJob,
+        onJobStatus: async ({ job, status, result, error }) => {
+            if (!job.providerRef) return;
+            await sendWebhook({
+                event: 'message_status',
+                jobId: job.id,
+                provider_ref: job.providerRef,
+                status,
+                phone: job.phone,
+                jid: result?.jid || null,
+                messageIds: result?.messageIds || [],
+                error: error || null
+            });
+        }
+    });
+    outboxQueue.pause(); // Attendre connection === 'open' avant d'expédier
+    await outboxQueue.init();
+
+    app.listen(config.port, () => {
+        console.log(`🚀 ${config.appName} WhatsApp Bot — port ${config.port} (session: ${config.sessionId})`);
+
+        if (config.renderExternalUrl && config.keepAliveEnabled) {
+            const KEEP_ALIVE_INTERVAL = 9 * 60 * 1000;
+            setInterval(() => {
+                if (isShuttingDown) return;
+                fetch(`${config.renderExternalUrl}/health`)
+                    .then((r) => {
+                        if (r.ok) console.log(`💓 Keep-alive ping OK (${new Date().toISOString()})`);
+                    })
+                    .catch(() => { });
+            }, KEEP_ALIVE_INTERVAL);
+            console.log(`💓 Keep-alive activé toutes les 9 min vers ${config.renderExternalUrl}/health`);
+        }
+    });
+
+    await connectToWhatsApp().catch((e) => {
+        console.error('⚠️ Avertissement démarrage WhatsApp :', e.message);
+        scheduleReconnect(false);
+    });
+}
+
+if (require.main === module) {
+    bootstrap().catch((err) => {
+        console.error('❌ Échec critique au démarrage :', err);
+        process.exit(1);
+    });
+}
+
+module.exports = { app, bootstrap };

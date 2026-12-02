@@ -1,0 +1,670 @@
+const fs = require('fs');
+const crypto = require('crypto');
+const { Pool } = require('pg');
+const {
+    useMultiFileAuthState,
+    BufferJSON,
+    initAuthCreds,
+    proto
+} = require('@whiskeysockets/baileys');
+
+/**
+ * Initialise un pool PostgreSQL partagé (sessions, opt-outs, outbox) avec tolérance aux pannes.
+ */
+async function initDatabase(pgConfig) {
+    if (!pgConfig) {
+        return { pool: null, active: false, status: 'Stockage local exclusif (aucune base PostgreSQL configurée)' };
+    }
+
+    const pool = new Pool(pgConfig);
+    pool.on('error', (err) => {
+        console.warn('⚠️ Erreur pool PostgreSQL (non bloquante) :', err.message);
+    });
+
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+                session_id VARCHAR(100) NOT NULL,
+                key_id VARCHAR(255) NOT NULL,
+                data TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (session_id, key_id)
+            );
+        `);
+
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS whatsapp_optouts (
+                session_id VARCHAR(100) NOT NULL,
+                phone VARCHAR(32) NOT NULL,
+                reason VARCHAR(120) DEFAULT 'user_stop',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (session_id, phone)
+            );
+        `);
+
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS whatsapp_outbox (
+                id VARCHAR(64) PRIMARY KEY,
+                session_id VARCHAR(100) NOT NULL,
+                provider_ref VARCHAR(160),
+                phone VARCHAR(32) NOT NULL,
+                legacy_fallback VARCHAR(32),
+                payload_json TEXT NOT NULL,
+                status VARCHAR(24) NOT NULL DEFAULT 'pending',
+                attempts INT NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_whatsapp_outbox_status
+            ON whatsapp_outbox (session_id, status, created_at);
+        `);
+
+        await pool.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_outbox_provider_ref
+            ON whatsapp_outbox (session_id, provider_ref)
+            WHERE provider_ref IS NOT NULL;
+        `);
+
+        return {
+            pool,
+            active: true,
+            status: 'PostgreSQL / NeonDB (avec miroir local synchronisé)'
+        };
+    } catch (err) {
+        console.error('⚠️ Base PostgreSQL indisponible ou quota dépassé :', err.message);
+        try {
+            await pool.end();
+        } catch (e) { }
+        return {
+            pool: null,
+            active: false,
+            status: 'Stockage local (PostgreSQL indisponible ou quota dépassé)'
+        };
+    }
+}
+
+/**
+ * Adaptateur d'authentification hybride corrigé :
+ * synchronise à la fois `creds` ET toutes les clés Signal (`keys`) vers le miroir local ET PostgreSQL.
+ */
+async function useHybridAuthState({ sessionId, authDir, dbContext }) {
+    if (!fs.existsSync(authDir)) {
+        fs.mkdirSync(authDir, { recursive: true });
+    }
+
+    const localAuthState = await useMultiFileAuthState(authDir);
+    const cache = new Map();
+    const pendingWrites = new Set();
+
+    let dbActive = Boolean(dbContext?.active && dbContext?.pool);
+    const pool = dbContext?.pool || null;
+
+    const disableDbOnQuota = (err) => {
+        if (err?.message && /quota|compute time|limit exceeded/i.test(err.message)) {
+            console.warn('⚠️ Quota PostgreSQL/NeonDB atteint : bascule automatique sur le miroir local.');
+            dbActive = false;
+            if (dbContext) {
+                dbContext.active = false;
+                dbContext.status = 'Stockage local (quota PostgreSQL atteint)';
+            }
+        }
+    };
+
+    const syncLocalCreds = async (credsObj) => {
+        try {
+            if (localAuthState.state.creds !== credsObj) {
+                for (const key of Object.keys(localAuthState.state.creds)) {
+                    delete localAuthState.state.creds[key];
+                }
+                Object.assign(localAuthState.state.creds, credsObj);
+            }
+            await localAuthState.saveCreds();
+        } catch (err) {
+            console.warn('⚠️ Erreur écriture miroir local creds :', err.message);
+        }
+    };
+
+    if (dbActive && pool) {
+        try {
+            const res = await pool.query(
+                'SELECT key_id, data FROM whatsapp_sessions WHERE session_id = $1',
+                [sessionId]
+            );
+            const keysToMirror = {};
+            for (const row of res.rows) {
+                try {
+                    const parsed = JSON.parse(row.data, BufferJSON.reviver);
+                    cache.set(row.key_id, parsed);
+
+                    if (row.key_id !== 'creds') {
+                        const dashIdx = row.key_id.indexOf('-');
+                        if (dashIdx > 0) {
+                            const category = row.key_id.slice(0, dashIdx);
+                            const id = row.key_id.slice(dashIdx + 1);
+                            if (!keysToMirror[category]) keysToMirror[category] = {};
+                            keysToMirror[category][id] = parsed;
+                        }
+                    }
+                } catch (e) { }
+            }
+
+            if (cache.has('creds')) {
+                await syncLocalCreds(cache.get('creds'));
+            }
+            if (Object.keys(keysToMirror).length > 0) {
+                try {
+                    await localAuthState.state.keys.set(keysToMirror);
+                } catch (e) { }
+            }
+            console.log(`🗄️ Session "${sessionId}" chargée depuis PostgreSQL (${cache.size} clés synchronisées avec le miroir local).`);
+        } catch (err) {
+            console.error('⚠️ Lecture initiale PostgreSQL échouée :', err.message);
+            disableDbOnQuota(err);
+        }
+    }
+
+    const writeDbKey = async (keyId, data) => {
+        cache.set(keyId, data);
+        if (!dbActive || !pool) return;
+
+        const promise = (async () => {
+            try {
+                const value = JSON.stringify(data, BufferJSON.replacer);
+                await pool.query(
+                    `INSERT INTO whatsapp_sessions (session_id, key_id, data, updated_at)
+                     VALUES ($1, $2, $3, NOW())
+                     ON CONFLICT (session_id, key_id)
+                     DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+                    [sessionId, keyId, value]
+                );
+            } catch (err) {
+                console.error(`⚠️ Erreur écriture BD [${keyId}] :`, err.message);
+                disableDbOnQuota(err);
+            }
+        })();
+
+        pendingWrites.add(promise);
+        try {
+            await promise;
+        } finally {
+            pendingWrites.delete(promise);
+        }
+    };
+
+    const deleteDbKey = async (keyId) => {
+        cache.delete(keyId);
+        if (!dbActive || !pool) return;
+
+        const promise = (async () => {
+            try {
+                await pool.query(
+                    'DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                    [sessionId, keyId]
+                );
+            } catch (err) {
+                console.error(`⚠️ Erreur suppression BD [${keyId}] :`, err.message);
+                disableDbOnQuota(err);
+            }
+        })();
+
+        pendingWrites.add(promise);
+        try {
+            await promise;
+        } finally {
+            pendingWrites.delete(promise);
+        }
+    };
+
+    // Unifier la référence `creds` entre cache RAM, miroir local et socket Baileys
+    let creds = cache.get('creds') || localAuthState.state.creds;
+    if (!creds) {
+        creds = initAuthCreds();
+    }
+    cache.set('creds', creds);
+    if (localAuthState.state.creds !== creds) {
+        for (const key of Object.keys(localAuthState.state.creds)) {
+            delete localAuthState.state.creds[key];
+        }
+        Object.assign(localAuthState.state.creds, creds);
+        creds = localAuthState.state.creds;
+        cache.set('creds', creds);
+    }
+
+    return {
+        state: {
+            creds,
+            keys: {
+                get: async (type, ids) => {
+                    const result = {};
+                    const missingIds = [];
+
+                    for (const id of ids) {
+                        const keyId = `${type}-${id}`;
+                        let value = cache.get(keyId);
+
+                        if (value === undefined) {
+                            missingIds.push(id);
+                            continue;
+                        }
+
+                        if (type === 'app-state-sync-key' && value) {
+                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                        }
+                        if (value) {
+                            result[id] = value;
+                        }
+                    }
+
+                    if (missingIds.length > 0) {
+                        // 1. Vérifier le miroir local
+                        const localFound = await localAuthState.state.keys.get(type, missingIds);
+                        const stillMissing = [];
+
+                        for (const id of missingIds) {
+                            let value = localFound[id];
+                            if (value) {
+                                cache.set(`${type}-${id}`, value);
+                                result[id] = value;
+                            } else {
+                                stillMissing.push(id);
+                            }
+                        }
+
+                        // 2. Sinon vérifier PostgreSQL si actif
+                        if (stillMissing.length > 0 && dbActive && pool) {
+                            for (const id of stillMissing) {
+                                const keyId = `${type}-${id}`;
+                                try {
+                                    const dbRes = await pool.query(
+                                        'SELECT data FROM whatsapp_sessions WHERE session_id = $1 AND key_id = $2',
+                                        [sessionId, keyId]
+                                    );
+                                    if (dbRes.rows.length > 0) {
+                                        let value = JSON.parse(dbRes.rows[0].data, BufferJSON.reviver);
+                                        cache.set(keyId, value);
+                                        if (type === 'app-state-sync-key' && value) {
+                                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                                        }
+                                        result[id] = value;
+                                    }
+                                } catch (err) {
+                                    disableDbOnQuota(err);
+                                }
+                            }
+                        }
+                    }
+
+                    return result;
+                },
+                set: async (data) => {
+                    // 1. Miroir local complet (garantit un fallback sans perte de clés Signal)
+                    try {
+                        await localAuthState.state.keys.set(data);
+                    } catch (err) {
+                        console.warn('⚠️ Erreur écriture miroir local keys :', err.message);
+                    }
+
+                    // 2. Cache RAM + PostgreSQL
+                    const tasks = [];
+                    for (const category in data) {
+                        for (const id in data[category]) {
+                            const value = data[category][id];
+                            const keyId = `${category}-${id}`;
+                            if (value) {
+                                tasks.push(writeDbKey(keyId, value));
+                            } else {
+                                tasks.push(deleteDbKey(keyId));
+                            }
+                        }
+                    }
+                    await Promise.all(tasks);
+                }
+            }
+        },
+        saveCreds: async () => {
+            await syncLocalCreds(creds);
+            await writeDbKey('creds', creds);
+        },
+        clearState: async () => {
+            cache.clear();
+            if (dbActive && pool) {
+                try {
+                    await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
+                } catch (e) { }
+            }
+            try {
+                if (fs.existsSync(authDir)) {
+                    fs.rmSync(authDir, { recursive: true, force: true });
+                }
+            } catch (e) { }
+            console.log(`🗑️ Session "${sessionId}" réinitialisée (mémoire, disque et BD).`);
+        },
+        flushPendingWrites: async () => {
+            if (pendingWrites.size > 0) {
+                await Promise.all(Array.from(pendingWrites));
+            }
+        }
+    };
+}
+
+/**
+ * Registre des désinscriptions (STOP / START) persistant en PostgreSQL avec fallback mémoire.
+ */
+class OptOutStore {
+    constructor({ sessionId, dbContext }) {
+        this.sessionId = sessionId;
+        this.dbContext = dbContext;
+        this.set = new Set();
+    }
+
+    async init() {
+        if (!this.dbContext?.active || !this.dbContext?.pool) return;
+        try {
+            const res = await this.dbContext.pool.query(
+                'SELECT phone FROM whatsapp_optouts WHERE session_id = $1',
+                [this.sessionId]
+            );
+            for (const row of res.rows) {
+                this.set.add(row.phone);
+            }
+        } catch (err) {
+            console.warn('⚠️ Chargement opt-outs échoué (mode mémoire) :', err.message);
+        }
+    }
+
+    isOptedOut(phone) {
+        return this.set.has(String(phone).replace(/\D/g, ''));
+    }
+
+    async optOut(phone, reason = 'user_stop') {
+        const clean = String(phone).replace(/\D/g, '');
+        if (!clean) return;
+        this.set.add(clean);
+
+        if (this.dbContext?.active && this.dbContext?.pool) {
+            try {
+                await this.dbContext.pool.query(
+                    `INSERT INTO whatsapp_optouts (session_id, phone, reason, updated_at)
+                     VALUES ($1, $2, $3, NOW())
+                     ON CONFLICT (session_id, phone)
+                     DO UPDATE SET reason = EXCLUDED.reason, updated_at = NOW()`,
+                    [this.sessionId, clean, reason]
+                );
+            } catch (err) {
+                console.warn('⚠️ Sauvegarde opt-out BD échouée :', err.message);
+            }
+        }
+    }
+
+    async optIn(phone) {
+        const clean = String(phone).replace(/\D/g, '');
+        if (!clean) return;
+        this.set.delete(clean);
+
+        if (this.dbContext?.active && this.dbContext?.pool) {
+            try {
+                await this.dbContext.pool.query(
+                    'DELETE FROM whatsapp_optouts WHERE session_id = $1 AND phone = $2',
+                    [this.sessionId, clean]
+                );
+            } catch (err) {
+                console.warn('⚠️ Suppression opt-out BD échouée :', err.message);
+            }
+        }
+    }
+
+    get size() {
+        return this.set.size;
+    }
+}
+
+/**
+ * File d'envoi asynchrone avec persistance PostgreSQL (fallback mémoire), idempotence (provider_ref)
+ * et tentatives bornées avec backoff exponentiel.
+ */
+class OutboxQueue {
+    constructor({ sessionId, dbContext, sendIntervalMs = 1500, maxRetries = 3, sender, onJobStatus }) {
+        this.sessionId = sessionId;
+        this.dbContext = dbContext;
+        this.sendIntervalMs = sendIntervalMs;
+        this.maxRetries = maxRetries;
+        this.sender = sender;
+        this.onJobStatus = onJobStatus;
+
+        this.jobs = [];
+        this.providerRefIndex = new Map();
+        this.waiters = new Map();
+        this.processing = false;
+        this.paused = false;
+    }
+
+    async init() {
+        if (!this.dbContext?.active || !this.dbContext?.pool) return;
+        try {
+            // Reprendre les jobs laissés en pending ou processing suite à un redémarrage
+            await this.dbContext.pool.query(
+                `UPDATE whatsapp_outbox
+                 SET status = 'pending', updated_at = NOW()
+                 WHERE session_id = $1 AND status = 'processing'`,
+                [this.sessionId]
+            );
+
+            const res = await this.dbContext.pool.query(
+                `SELECT id, provider_ref, phone, legacy_fallback, payload_json, attempts
+                 FROM whatsapp_outbox
+                 WHERE session_id = $1 AND status = 'pending'
+                 ORDER BY created_at ASC
+                 LIMIT 500`,
+                [this.sessionId]
+            );
+
+            for (const row of res.rows) {
+                const job = {
+                    id: row.id,
+                    providerRef: row.provider_ref || null,
+                    phone: row.phone,
+                    legacyFallback: row.legacy_fallback || null,
+                    items: JSON.parse(row.payload_json),
+                    status: 'pending',
+                    attempts: row.attempts || 0
+                };
+                this.jobs.push(job);
+                if (job.providerRef) {
+                    this.providerRefIndex.set(job.providerRef, job);
+                }
+            }
+
+            if (this.jobs.length > 0) {
+                console.log(`📬 ${this.jobs.length} message(s) en attente rechargé(s) depuis PostgreSQL.`);
+            }
+        } catch (err) {
+            console.warn('⚠️ Rechargement outbox PostgreSQL ignoré :', err.message);
+        }
+    }
+
+    async enqueue({ providerRef = null, phone, legacyFallback = null, items }) {
+        // 1. Idempotence sur provider_ref
+        if (providerRef) {
+            const existingMem = this.providerRefIndex.get(providerRef);
+            if (existingMem && existingMem.status !== 'failed') {
+                return { duplicate: true, job: existingMem };
+            }
+
+            if (this.dbContext?.active && this.dbContext?.pool) {
+                try {
+                    const existingDb = await this.dbContext.pool.query(
+                        `SELECT id, status, phone FROM whatsapp_outbox
+                         WHERE session_id = $1 AND provider_ref = $2`,
+                        [this.sessionId, providerRef]
+                    );
+                    if (existingDb.rows.length > 0 && existingDb.rows[0].status !== 'failed') {
+                        return {
+                            duplicate: true,
+                            job: {
+                                id: existingDb.rows[0].id,
+                                providerRef,
+                                phone: existingDb.rows[0].phone,
+                                status: existingDb.rows[0].status
+                            }
+                        };
+                    }
+                } catch (e) { }
+            }
+        }
+
+        const job = {
+            id: crypto.randomUUID(),
+            providerRef: providerRef || null,
+            phone,
+            legacyFallback: legacyFallback || null,
+            items,
+            status: 'pending',
+            attempts: 0
+        };
+
+        if (this.dbContext?.active && this.dbContext?.pool) {
+            try {
+                await this.dbContext.pool.query(
+                    `INSERT INTO whatsapp_outbox
+                     (id, session_id, provider_ref, phone, legacy_fallback, payload_json, status, attempts)
+                     VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0)`,
+                    [job.id, this.sessionId, job.providerRef, job.phone, job.legacyFallback, JSON.stringify(items)]
+                );
+            } catch (err) {
+                console.warn('⚠️ Persistance outbox BD échouée (conservation en mémoire) :', err.message);
+            }
+        }
+
+        this.jobs.push(job);
+        if (job.providerRef) {
+            this.providerRefIndex.set(job.providerRef, job);
+            if (this.providerRefIndex.size > 2000) {
+                const oldest = this.providerRefIndex.keys().next().value;
+                this.providerRefIndex.delete(oldest);
+            }
+        }
+
+        this.trigger();
+        return { duplicate: false, job };
+    }
+
+    waitForJob(jobId) {
+        return new Promise((resolve, reject) => {
+            this.waiters.set(jobId, { resolve, reject });
+        });
+    }
+
+    async _updateDbStatus(job, status, lastError = null) {
+        if (!this.dbContext?.active || !this.dbContext?.pool) return;
+        try {
+            await this.dbContext.pool.query(
+                `UPDATE whatsapp_outbox
+                 SET status = $1, attempts = $2, last_error = $3, updated_at = NOW()
+                 WHERE id = $4`,
+                [status, job.attempts, lastError, job.id]
+            );
+        } catch (e) { }
+    }
+
+    trigger() {
+        if (this.processing || this.paused || this.jobs.length === 0) return;
+        this._runLoop().catch((err) => {
+            console.error('❌ Erreur boucle outbox :', err.message);
+            this.processing = false;
+        });
+    }
+
+    async _runLoop() {
+        if (this.processing) return;
+        this.processing = true;
+
+        try {
+            while (this.jobs.length > 0 && !this.paused) {
+                const job = this.jobs.shift();
+                job.status = 'processing';
+                job.attempts += 1;
+                await this._updateDbStatus(job, 'processing', null);
+
+                try {
+                    const result = await this.sender(job);
+                    job.status = 'sent';
+                    await this._updateDbStatus(job, 'sent', null);
+
+                    const waiter = this.waiters.get(job.id);
+                    if (waiter) {
+                        this.waiters.delete(job.id);
+                        waiter.resolve(result);
+                    }
+
+                    if (this.onJobStatus) {
+                        await this.onJobStatus({ job, status: 'sent', result });
+                    }
+                } catch (err) {
+                    const errMsg = err?.message || String(err);
+
+                    // Si la connexion WhatsApp est temporairement hors ligne, remettre le job en tête et attendre la reconnexion
+                    if (err?.code === 'BOT_NOT_CONNECTED') {
+                        job.attempts = Math.max(0, job.attempts - 1);
+                        job.status = 'pending';
+                        this.jobs.unshift(job);
+                        await this._updateDbStatus(job, 'pending', errMsg);
+                        break;
+                    }
+
+                    if (job.attempts < this.maxRetries) {
+                        job.status = 'pending';
+                        await this._updateDbStatus(job, 'pending', errMsg);
+                        const backoffMs = Math.min(2000 * Math.pow(2, job.attempts - 1), 15000);
+                        setTimeout(() => {
+                            this.jobs.push(job);
+                            this.trigger();
+                        }, backoffMs);
+                    } else {
+                        job.status = 'failed';
+                        await this._updateDbStatus(job, 'failed', errMsg);
+
+                        const waiter = this.waiters.get(job.id);
+                        if (waiter) {
+                            this.waiters.delete(job.id);
+                            waiter.reject(err);
+                        }
+
+                        if (this.onJobStatus) {
+                            await this.onJobStatus({ job, status: 'failed', error: errMsg });
+                        }
+                    }
+                }
+
+                if (this.jobs.length > 0 && this.sendIntervalMs > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, this.sendIntervalMs));
+                }
+            }
+        } finally {
+            this.processing = false;
+        }
+    }
+
+    pause() {
+        this.paused = true;
+    }
+
+    resume() {
+        this.paused = false;
+        this.trigger();
+    }
+
+    get length() {
+        return this.jobs.length;
+    }
+}
+
+module.exports = {
+    initDatabase,
+    useHybridAuthState,
+    OptOutStore,
+    OutboxQueue
+};
