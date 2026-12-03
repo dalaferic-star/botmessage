@@ -122,12 +122,12 @@ async function simulateHumanTyping(sock, jid, itemOrText, options = {}) {
     const kind = isItemObj ? String(itemOrText.kind || 'text') : 'text';
     const presenceState = kind === 'audio' ? 'recording' : 'composing';
 
-    // En mode rapide (sync=true ou commande système immédiate), on garde le signal humain mais plus bref
+    // En mode rapide (sync=true ou commande système immédiate), on garde TOUJOURS un indicateur visible « en train d'écrire… »
     const thinkMs = fastMode
-        ? randomInt(400, 1000, rng)
+        ? randomInt(500, 1100, rng)
         : randomInt(thinkingMinMs, thinkingMaxMs, rng);
     const typeMs = fastMode
-        ? computeTypingDurationMs(text, { minTypingMs: 900, maxTypingMs: 2600, rng })
+        ? computeTypingDurationMs(text, { minTypingMs: 1200, maxTypingMs: 2800, rng })
         : computeTypingDurationMs(text, { minTypingMs, maxTypingMs, rng });
 
     // 1. Temps de réflexion / lecture
@@ -379,6 +379,77 @@ class HumanPacingController {
     }
 }
 
+/**
+ * Verrou global sérialisé pour TOUS les envois WhatsApp (campagnes groupées, relances automatiques,
+ * messages transactionnels et réponses système).
+ *
+ * Garanties absolues anti-ban :
+ * 1. Jamais deux messages envoyés à la même seconde (exécution strictement sérialisée 1 par 1).
+ * 2. Toujours au moins `minDifferentRecipientGapMs` (5 000 ms = 5 s par défaut) entre deux
+ *    destinataires différents, même pour les envois automatiques.
+ * 3. Au moins `minSameRecipientGapMs` (1 200 ms) entre deux messages successifs au même destinataire.
+ */
+class GlobalHumanSendGate {
+    constructor(options = {}) {
+        this.enabled = options.enabled !== false;
+        this.minDifferentRecipientGapMs = Math.max(0, Number(options.minDifferentRecipientGapMs ?? 5000));
+        this.minSameRecipientGapMs = Math.max(0, Number(options.minSameRecipientGapMs ?? 1200));
+        this.jitterMaxMs = Math.max(0, Number(options.jitterMaxMs ?? 1500));
+        this.sleepFn = options.sleepFn || sleep;
+        this.nowFn = options.nowFn || (() => Date.now());
+        this.rng = options.rng || Math.random;
+
+        this._tail = Promise.resolve();
+        this.lastSentAt = 0;
+        this.lastRecipientJid = null;
+        this.totalSerializedSends = 0;
+    }
+
+    async runExclusive(targetJid, sendFn) {
+        const prev = this._tail;
+        let release;
+        this._tail = new Promise((resolve) => {
+            release = resolve;
+        });
+
+        await prev;
+        try {
+            if (this.enabled && this.lastSentAt > 0) {
+                const now = this.nowFn();
+                const isDifferentRecipient = Boolean(
+                    this.lastRecipientJid && targetJid && this.lastRecipientJid !== targetJid
+                );
+                const requiredGap = isDifferentRecipient
+                    ? this.minDifferentRecipientGapMs
+                    : this.minSameRecipientGapMs;
+                const elapsed = now - this.lastSentAt;
+                if (elapsed < requiredGap) {
+                    const jitter = this.jitterMaxMs > 0 ? randomInt(0, this.jitterMaxMs, this.rng) : 0;
+                    await this.sleepFn(requiredGap - elapsed + jitter);
+                }
+            }
+
+            const result = await sendFn();
+            this.lastSentAt = this.nowFn();
+            if (targetJid) this.lastRecipientJid = targetJid;
+            this.totalSerializedSends += 1;
+            return result;
+        } finally {
+            release();
+        }
+    }
+
+    getStats() {
+        return {
+            enabled: this.enabled,
+            minDifferentRecipientGapSec: Math.round(this.minDifferentRecipientGapMs / 1000),
+            minSameRecipientGapMs: this.minSameRecipientGapMs,
+            totalSerializedSends: this.totalSerializedSends,
+            lastSentAtIso: this.lastSentAt > 0 ? new Date(this.lastSentAt).toISOString() : null
+        };
+    }
+}
+
 module.exports = {
     sleep,
     randomInt,
@@ -387,5 +458,6 @@ module.exports = {
     isInteractiveJob,
     simulateHumanIncomingRead,
     simulateHumanTyping,
-    HumanPacingController
+    HumanPacingController,
+    GlobalHumanSendGate
 };

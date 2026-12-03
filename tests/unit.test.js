@@ -390,3 +390,47 @@ test('human-behavior — HumanPacingController (max 5/min, vague de 5 personnes 
     const sixthAllowed = pacing.checkBeforeSend({ providerRef: 'camp:wave2:u6', isSync: false }, wave2Start);
     assert.equal(sixthAllowed.allowed, true);
 });
+
+test('human-behavior — GlobalHumanSendGate sérialise tous les envois (>= 5s entre deux destinataires différents, jamais 2 envois à la même seconde)', async () => {
+    const { GlobalHumanSendGate } = require('../src/human-behavior');
+
+    let fakeNow = 1_700_000_000_000;
+    const sleeps = [];
+    const sendLog = [];
+
+    const gate = new GlobalHumanSendGate({
+        enabled: true,
+        minDifferentRecipientGapMs: 5000,
+        minSameRecipientGapMs: 1200,
+        jitterMaxMs: 0,
+        nowFn: () => fakeNow,
+        sleepFn: async (ms) => {
+            sleeps.push(ms);
+            fakeNow += ms;
+        }
+    });
+
+    // Lancer 3 envois en parallèle (2 destinataires différents + 1 second item au même destinataire)
+    await Promise.all([
+        gate.runExclusive('2290197000001@s.whatsapp.net', async () => {
+            sendLog.push({ jid: 'A', at: fakeNow });
+            return 'ok-1';
+        }),
+        gate.runExclusive('2290197000002@s.whatsapp.net', async () => {
+            sendLog.push({ jid: 'B', at: fakeNow });
+            return 'ok-2';
+        }),
+        gate.runExclusive('2290197000002@s.whatsapp.net', async () => {
+            sendLog.push({ jid: 'B2', at: fakeNow });
+            return 'ok-3';
+        })
+    ]);
+
+    assert.equal(sendLog.length, 3);
+    // Jamais à la même seconde, et >= 5 000 ms entre destinataire A et destinataire B
+    assert.ok(sendLog[1].at - sendLog[0].at >= 5000);
+    // >= 1 200 ms entre deux messages successifs au même destinataire B
+    assert.ok(sendLog[2].at - sendLog[1].at >= 1200);
+    assert.equal(gate.getStats().totalSerializedSends, 3);
+    assert.equal(gate.getStats().minDifferentRecipientGapSec, 5);
+});

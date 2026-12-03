@@ -32,12 +32,19 @@ const {
 } = require('./src/storage');
 const {
     HumanPacingController,
+    GlobalHumanSendGate,
     isInteractiveJob,
     simulateHumanIncomingRead,
     simulateHumanTyping
 } = require('./src/human-behavior');
 
 const config = loadConfig();
+const globalSendGate = new GlobalHumanSendGate({
+    enabled: config.humanBehaviorEnabled,
+    minDifferentRecipientGapMs: config.humanMinRecipientGapMs,
+    minSameRecipientGapMs: 1200,
+    jitterMaxMs: 1500
+});
 const humanPacing = new HumanPacingController({
     enabled: config.humanBehaviorEnabled,
     minInterMessageMs: config.humanMinDelayMs,
@@ -209,17 +216,20 @@ async function deliverOutboxJob(job) {
 
     for (const item of job.items) {
         const content = toBaileysMessageContent(item);
-        // Comportement humain : temps de réflexion + « en train d'écrire… » / « enregistre un audio… » proportionnel à la longueur
-        await simulateHumanTyping(sock, targetJid, item, {
-            enabled: config.humanBehaviorEnabled,
-            fastMode,
-            thinkingMinMs: config.humanThinkingMinMs,
-            thinkingMaxMs: config.humanThinkingMaxMs,
-            minTypingMs: config.humanTypingMinMs,
-            maxTypingMs: config.humanTypingMaxMs
+        // Verrou global sérialisé : jamais deux messages à la même seconde, minimum 5s entre deux
+        // destinataires différents, et simulation « en train d'écrire… » systématique avant envoi.
+        const sent = await globalSendGate.runExclusive(targetJid, async () => {
+            await simulateHumanTyping(sock, targetJid, item, {
+                enabled: config.humanBehaviorEnabled,
+                fastMode,
+                thinkingMinMs: config.humanThinkingMinMs,
+                thinkingMaxMs: config.humanThinkingMaxMs,
+                minTypingMs: config.humanTypingMinMs,
+                maxTypingMs: config.humanTypingMaxMs
+            });
+            console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${targetJid}`);
+            return sock.sendMessage(targetJid, content);
         });
-        console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${targetJid}`);
-        const sent = await sock.sendMessage(targetJid, content);
         if (sent?.key?.id) {
             messageIds.push(sent.key.id);
         }
@@ -240,11 +250,13 @@ const HELP_COMMANDS = new Set(['aide', 'help', '?']);
 async function sendDirectSystemReply(jid, text) {
     if (!sock || !botReady) return;
     try {
-        await simulateHumanTyping(sock, jid, text, {
-            enabled: config.humanBehaviorEnabled,
-            fastMode: true
+        await globalSendGate.runExclusive(jid, async () => {
+            await simulateHumanTyping(sock, jid, text, {
+                enabled: config.humanBehaviorEnabled,
+                fastMode: true
+            });
+            return sock.sendMessage(jid, { text });
         });
-        await sock.sendMessage(jid, { text });
     } catch (err) {
         console.warn(`⚠️ Réponse système non envoyée à ${jid} :`, err.message);
     }
@@ -618,7 +630,11 @@ app.get('/health', (req, res) => {
             humanBehavior: config.humanBehaviorEnabled,
             userRateLimitPerMin: config.userRateLimitPerMin
         },
-        antiBan: humanPacing.getStats()
+        antiBan: {
+            ...humanPacing.getStats(),
+            alwaysSimulateTyping: config.humanBehaviorEnabled,
+            globalSendGate: globalSendGate.getStats()
+        }
     });
 });
 

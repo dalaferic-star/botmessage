@@ -83,8 +83,9 @@ function loadConfig() {
         humanThinkingMaxMs: parsePositiveInt(process.env.HUMAN_THINKING_MAX_MS, 2800),
         humanTypingMinMs: parsePositiveInt(process.env.HUMAN_TYPING_MIN_MS, 1800),
         humanTypingMaxMs: parsePositiveInt(process.env.HUMAN_TYPING_MAX_MS, 9500),
-        humanMinDelayMs: parsePositiveInt(process.env.HUMAN_MIN_DELAY_MS, 8000),
-        humanMaxDelayMs: parsePositiveInt(process.env.HUMAN_MAX_DELAY_MS, 15000),
+        humanMinDelayMs: parsePositiveInt(process.env.HUMAN_MIN_DELAY_MS, 5000),
+        humanMaxDelayMs: parsePositiveInt(process.env.HUMAN_MAX_DELAY_MS, 14000),
+        humanMinRecipientGapMs: parsePositiveInt(process.env.HUMAN_MIN_RECIPIENT_GAP_MS, 5000),
         perMinuteOutboundLimit: parsePositiveInt(process.env.PER_MINUTE_OUTBOUND_LIMIT, 5),
         humanBatchRestEvery: parsePositiveInt(process.env.HUMAN_BATCH_REST_EVERY, 5),
         humanBatchRestMinMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MIN_MS, 300000), // 5 min
