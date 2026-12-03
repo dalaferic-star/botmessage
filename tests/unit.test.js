@@ -314,7 +314,7 @@ test('human-behavior — temps de frappe proportionnel, présence composing/reco
     assert.ok(events.some(([kind, count]) => kind === 'read' && count === 1));
 });
 
-test('human-behavior — HumanPacingController (plage horaire Bénin, quotas horaire/journalier, pause inter-lot)', () => {
+test('human-behavior — HumanPacingController (max 5/min, vague de 5 personnes + pause 5 min, plage horaire Bénin)', () => {
     const { HumanPacingController } = require('../src/human-behavior');
 
     // 02h30 heure du Bénin (01h30 UTC)
@@ -324,13 +324,14 @@ test('human-behavior — HumanPacingController (plage horaire Bénin, quotas hor
 
     const pacing = new HumanPacingController({
         enabled: true,
-        minInterMessageMs: 10000,
-        maxInterMessageMs: 20000,
-        batchRestEvery: 3,
-        batchRestMinMs: 50000,
-        batchRestMaxMs: 60000,
-        hourlyLimit: 3,
-        dailyLimit: 5,
+        minInterMessageMs: 8000,
+        maxInterMessageMs: 12000,
+        perMinuteLimit: 5,
+        batchRestEvery: 5,
+        batchRestMinMs: 300000, // 5 min
+        batchRestMaxMs: 300000, // 5 min exact pour déterminisme du test
+        hourlyLimit: 50,
+        dailyLimit: 120,
         quietHoursEnabled: true,
         activeHourStart: 7,
         activeHourEnd: 22,
@@ -350,25 +351,42 @@ test('human-behavior — HumanPacingController (plage horaire Bénin, quotas hor
     const nightAdminTest = pacing.checkBeforeSend({ providerRef: 'admin-test:123', isSync: true }, nightBenin);
     assert.equal(nightAdminTest.allowed, true);
 
-    // En journée : 3 envois autorisés, 3e déclenche la pause inter-lot, 4e bloqué par quota horaire
-    assert.equal(pacing.checkBeforeSend({ providerRef: 'camp:1' }, dayBenin).allowed, true);
-    const p1 = pacing.recordSendAndComputeNextDelayMs(dayBenin);
-    assert.equal(p1.isBatchRest, false);
-    assert.ok(p1.delayMs >= 10000 && p1.delayMs <= 20000);
+    // Vague 1 : 5 envois groupés autorisés en moins d'1 minute
+    for (let i = 0; i < 5; i++) {
+        const ts = dayBenin + i * 8000;
+        const job = { providerRef: `camp:wave1:u${i + 1}`, isSync: false };
+        assert.equal(pacing.checkBeforeSend(job, ts).allowed, true);
+        const res = pacing.recordSendAndComputeNextDelayMs(ts, job);
+        if (i < 4) {
+            assert.equal(res.isBatchRest, false);
+            assert.ok(res.delayMs >= 8000 && res.delayMs <= 12000);
+        } else {
+            // 5e destinataire -> pause de 5 minutes déclenchée
+            assert.equal(res.isBatchRest, true);
+            assert.equal(res.delayMs, 300000);
+        }
+    }
 
-    const p2 = pacing.recordSendAndComputeNextDelayMs(dayBenin + 15000);
-    assert.equal(p2.isBatchRest, false);
+    // 6e destinataire immédiatement bloqué pendant la pause de 5 minutes
+    const after5Ts = dayBenin + 40000;
+    const sixthBlocked = pacing.checkBeforeSend({ providerRef: 'camp:wave2:u6', isSync: false }, after5Ts);
+    assert.equal(sixthBlocked.allowed, false);
+    assert.match(sixthBlocked.reason, /batch_cooldown_5min/);
+    assert.ok(sixthBlocked.waitMs >= 290000);
 
-    const p3 = pacing.recordSendAndComputeNextDelayMs(dayBenin + 30000);
-    assert.equal(p3.isBatchRest, true);
-    assert.ok(p3.delayMs >= 50000 && p3.delayMs <= 60000);
+    // Pendant la pause de 5 minutes d'une campagne, une réponse interactive reste autorisée
+    const replyDuringPause = pacing.checkBeforeSend({ providerRef: 'auto-reply:wamid-9', isSync: false }, after5Ts);
+    assert.equal(replyDuringPause.allowed, true);
 
-    const afterHourlyLimit = pacing.checkBeforeSend({ providerRef: 'camp:4' }, dayBenin + 40000);
-    assert.equal(afterHourlyLimit.allowed, false);
-    assert.match(afterHourlyLimit.reason, /hourly_limit_reached/);
+    const stats = pacing.getStats(after5Ts);
+    assert.equal(stats.sentLastMinute, 5);
+    assert.equal(stats.perMinuteLimit, 5);
+    assert.equal(stats.batchRestEvery, 5);
+    assert.equal(stats.batchRestMinMinutes, 5);
+    assert.ok(stats.batchCooldownRemainingSec > 0);
 
-    const stats = pacing.getStats(dayBenin + 40000);
-    assert.equal(stats.sentThisHour, 3);
-    assert.equal(stats.sentToday, 3);
-    assert.equal(stats.withinActiveHours, true);
+    // Après 5 minutes (300 000 ms depuis le 5e envoi), la vague 2 (5 personnes suivantes) repart !
+    const wave2Start = dayBenin + 4 * 8000 + 300000;
+    const sixthAllowed = pacing.checkBeforeSend({ providerRef: 'camp:wave2:u6', isSync: false }, wave2Start);
+    assert.equal(sixthAllowed.allowed, true);
 });

@@ -42,6 +42,7 @@ const humanPacing = new HumanPacingController({
     enabled: config.humanBehaviorEnabled,
     minInterMessageMs: config.humanMinDelayMs,
     maxInterMessageMs: config.humanMaxDelayMs,
+    perMinuteLimit: config.perMinuteOutboundLimit,
     batchRestEvery: config.humanBatchRestEvery,
     batchRestMinMs: config.humanBatchRestMinMs,
     batchRestMaxMs: config.humanBatchRestMaxMs,

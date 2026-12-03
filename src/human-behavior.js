@@ -193,12 +193,14 @@ async function simulateHumanTyping(sock, jid, itemOrText, options = {}) {
 class HumanPacingController {
     constructor(options = {}) {
         this.enabled = options.enabled !== false;
-        this.minInterMessageMs = Math.max(0, Number(options.minInterMessageMs ?? 10000));
-        this.maxInterMessageMs = Math.max(this.minInterMessageMs, Number(options.maxInterMessageMs ?? 26000));
-        this.batchRestEvery = Math.max(0, Number(options.batchRestEvery ?? 12));
-        this.batchRestMinMs = Math.max(0, Number(options.batchRestMinMs ?? 45000));
-        this.batchRestMaxMs = Math.max(this.batchRestMinMs, Number(options.batchRestMaxMs ?? 95000));
-        this.hourlyLimit = Math.max(0, Number(options.hourlyLimit ?? 35));
+        this.minInterMessageMs = Math.max(0, Number(options.minInterMessageMs ?? 8000));
+        this.maxInterMessageMs = Math.max(this.minInterMessageMs, Number(options.maxInterMessageMs ?? 15000));
+        // Vagues d'envois groupés : max 5 envois par minute, puis pause de 5 minutes après chaque vague de 5 personnes
+        this.perMinuteLimit = Math.max(0, Number(options.perMinuteLimit ?? 5));
+        this.batchRestEvery = Math.max(0, Number(options.batchRestEvery ?? 5));
+        this.batchRestMinMs = Math.max(0, Number(options.batchRestMinMs ?? 300000)); // 5 min
+        this.batchRestMaxMs = Math.max(this.batchRestMinMs, Number(options.batchRestMaxMs ?? 330000)); // 5 min à 5 min 30
+        this.hourlyLimit = Math.max(0, Number(options.hourlyLimit ?? 50));
         this.dailyLimit = Math.max(0, Number(options.dailyLimit ?? 120));
         this.quietHoursEnabled = options.quietHoursEnabled !== false;
         this.activeHourStart = Number.isFinite(Number(options.activeHourStart)) ? Number(options.activeHourStart) : 7;
@@ -208,13 +210,20 @@ class HumanPacingController {
         this.nowFn = options.nowFn || (() => Date.now());
 
         this.sentTimestamps = [];
+        this.bulkSentTimestamps = [];
         this.consecutiveSent = 0;
+        this.bulkConsecutiveSent = 0;
+        this.batchCooldownUntil = 0;
     }
 
     _pruneTimestamps(now) {
         const dayAgo = now - 24 * 60 * 60 * 1000;
         while (this.sentTimestamps.length > 0 && this.sentTimestamps[0] < dayAgo) {
             this.sentTimestamps.shift();
+        }
+        const minAgo = now - 60 * 1000;
+        while (this.bulkSentTimestamps.length > 0 && this.bulkSentTimestamps[0] < minAgo) {
+            this.bulkSentTimestamps.shift();
         }
     }
 
@@ -245,13 +254,15 @@ class HumanPacingController {
 
     /**
      * Vérifie si un job peut être envoyé maintenant ou s'il faut patienter
-     * (plage nocturne ou quota horaire/journalier atteint).
+     * (plage nocturne, pause de 5 min après 5 personnes, plafond 5/min ou quotas horaire/journalier).
      */
     checkBeforeSend(job, now = this.nowFn()) {
         if (!this.enabled) return { allowed: true, waitMs: 0, reason: null };
 
-        // Les réponses interactives et tests admin ne sont jamais bloqués par la plage nocturne
-        if (!isInteractiveJob(job) && !this.isWithinActiveHours(now)) {
+        const interactive = isInteractiveJob(job);
+
+        // Les réponses interactives et tests admin ne sont jamais bloqués par la plage nocturne ni la pause de campagne
+        if (!interactive && !this.isWithinActiveHours(now)) {
             return {
                 allowed: false,
                 waitMs: this.msUntilActiveHours(now),
@@ -259,7 +270,28 @@ class HumanPacingController {
             };
         }
 
+        // Pause obligatoire de 5 minutes après une vague de 5 envois groupés
+        if (!interactive && this.batchCooldownUntil > now) {
+            const waitMs = Math.max(1000, this.batchCooldownUntil - now);
+            return {
+                allowed: false,
+                waitMs,
+                reason: `batch_cooldown_5min (${Math.ceil(waitMs / 1000)}s restantes après ${this.batchRestEvery} envois)`
+            };
+        }
+
         this._pruneTimestamps(now);
+
+        // Plafond strict : max 5 envois groupés par minute glissante
+        if (!interactive && this.perMinuteLimit > 0 && this.bulkSentTimestamps.length >= this.perMinuteLimit) {
+            const oldestMin = this.bulkSentTimestamps[0];
+            const waitMs = Math.max(1000, oldestMin + 60 * 1000 - now);
+            return {
+                allowed: false,
+                waitMs,
+                reason: `per_minute_limit_reached (${this.bulkSentTimestamps.length}/${this.perMinuteLimit} par min)`
+            };
+        }
 
         if (this.dailyLimit > 0 && this.sentTimestamps.length >= this.dailyLimit) {
             const oldest = this.sentTimestamps[0];
@@ -288,21 +320,31 @@ class HumanPacingController {
 
     /**
      * Enregistre un envoi réussi et calcule la pause humaine avant le destinataire suivant.
+     * Pour les envois groupés : après `batchRestEvery` (5) destinataires, déclenche une pause de 5 min.
      */
-    recordSendAndComputeNextDelayMs(now = this.nowFn()) {
+    recordSendAndComputeNextDelayMs(now = this.nowFn(), job = null) {
         this._pruneTimestamps(now);
         this.sentTimestamps.push(now);
         this.consecutiveSent += 1;
+
+        const interactive = isInteractiveJob(job);
 
         if (!this.enabled) {
             return { delayMs: 0, isBatchRest: false };
         }
 
-        if (this.batchRestEvery > 0 && this.consecutiveSent % this.batchRestEvery === 0) {
-            return {
-                delayMs: randomInt(this.batchRestMinMs, this.batchRestMaxMs, this.rng),
-                isBatchRest: true
-            };
+        if (!interactive) {
+            this.bulkSentTimestamps.push(now);
+            this.bulkConsecutiveSent += 1;
+
+            if (this.batchRestEvery > 0 && this.bulkConsecutiveSent % this.batchRestEvery === 0) {
+                const restMs = randomInt(this.batchRestMinMs, this.batchRestMaxMs, this.rng);
+                this.batchCooldownUntil = now + restMs;
+                return {
+                    delayMs: restMs,
+                    isBatchRest: true
+                };
+            }
         }
 
         return {
@@ -315,17 +357,24 @@ class HumanPacingController {
         this._pruneTimestamps(now);
         const hourAgo = now - 60 * 60 * 1000;
         const sentThisHour = this.sentTimestamps.filter((ts) => ts >= hourAgo).length;
+        const batchCooldownRemainingSec =
+            this.batchCooldownUntil > now ? Math.ceil((this.batchCooldownUntil - now) / 1000) : 0;
         return {
             humanBehaviorEnabled: this.enabled,
+            sentLastMinute: this.bulkSentTimestamps.length,
+            perMinuteLimit: this.perMinuteLimit,
             sentThisHour,
             hourlyLimit: this.hourlyLimit,
             sentToday: this.sentTimestamps.length,
             dailyLimit: this.dailyLimit,
             consecutiveSent: this.consecutiveSent,
+            bulkConsecutiveSent: this.bulkConsecutiveSent,
+            batchRestEvery: this.batchRestEvery,
+            batchRestMinMinutes: Math.round(this.batchRestMinMs / 60000),
+            batchCooldownRemainingSec,
             withinActiveHours: this.isWithinActiveHours(now),
             activeWindowBenin: `${String(this.activeHourStart).padStart(2, '0')}h00–${String(this.activeHourEnd).padStart(2, '0')}h00 (UTC+${this.utcOffsetHours})`,
-            delayRangeSec: `${Math.round(this.minInterMessageMs / 1000)}s–${Math.round(this.maxInterMessageMs / 1000)}s`,
-            batchRestEvery: this.batchRestEvery
+            delayRangeSec: `${Math.round(this.minInterMessageMs / 1000)}s–${Math.round(this.maxInterMessageMs / 1000)}s`
         };
     }
 }

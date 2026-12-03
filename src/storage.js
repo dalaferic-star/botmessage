@@ -587,17 +587,26 @@ class OutboxQueue {
 
         try {
             while (this.jobs.length > 0 && !this.paused) {
-                const nextJob = this.jobs[0];
-
-                // Contrôle anti-ban : plage horaire humaine (Bénin) & quotas horaire/journalier
+                // Contrôle anti-ban : sélectionner le premier job autorisé maintenant (permet aux réponses
+                // interactives / tests admin de passer même pendant une pause de 5 min d'une campagne groupée)
+                let chosenIndex = 0;
                 if (this.pacingController) {
-                    const gate = this.pacingController.checkBeforeSend(nextJob);
-                    if (!gate.allowed) {
-                        const waitSec = Math.round(gate.waitMs / 1000);
-                        console.log(`🛡️ [Anti-Ban] File mise en pause (${gate.reason}) — reprise automatique dans ${waitSec}s.`);
+                    let firstGate = null;
+                    chosenIndex = -1;
+                    for (let i = 0; i < this.jobs.length; i++) {
+                        const gate = this.pacingController.checkBeforeSend(this.jobs[i]);
+                        if (gate.allowed) {
+                            chosenIndex = i;
+                            break;
+                        }
+                        if (!firstGate) firstGate = gate;
+                    }
+
+                    if (chosenIndex === -1 && firstGate) {
+                        const waitSec = Math.round(firstGate.waitMs / 1000);
+                        console.log(`🛡️ [Anti-Ban] File mise en pause (${firstGate.reason}) — reprise automatique dans ${waitSec}s.`);
                         if (this.resumeTimer) clearTimeout(this.resumeTimer);
-                        // Limiter le timer individuel à 30 min max pour éviter tout overflow Node
-                        const scheduleMs = Math.min(gate.waitMs, 30 * 60 * 1000);
+                        const scheduleMs = Math.min(firstGate.waitMs, 30 * 60 * 1000);
                         this.resumeTimer = setTimeout(() => {
                             this.resumeTimer = null;
                             this.trigger();
@@ -609,7 +618,7 @@ class OutboxQueue {
                     }
                 }
 
-                const job = this.jobs.shift();
+                const [job] = this.jobs.splice(chosenIndex, 1);
                 job.status = 'processing';
                 job.attempts += 1;
                 await this._updateDbStatus(job, 'processing', null);
@@ -666,13 +675,13 @@ class OutboxQueue {
                     }
                 }
 
-                // Pause humaine aléatoire (jitter) + pause longue périodique par lot entre deux destinataires
+                // Enregistrer l'envoi : après 5 envois groupés, batchCooldownUntil (5 min) est armé
+                // et géré sans bloquer la boucle (les réponses interactives restent possibles pendant la pause)
                 if (sentSuccessfully && this.pacingController) {
-                    const pacing = this.pacingController.recordSendAndComputeNextDelayMs();
-                    if (this.jobs.length > 0 && pacing.delayMs > 0) {
-                        if (pacing.isBatchRest) {
-                            console.log(`☕ [Anti-Ban] Pause naturelle inter-lot de ${Math.round(pacing.delayMs / 1000)}s avant le prochain destinataire.`);
-                        }
+                    const pacing = this.pacingController.recordSendAndComputeNextDelayMs(undefined, job);
+                    if (pacing.isBatchRest) {
+                        console.log(`☕ [Anti-Ban] Vague de ${this.pacingController.batchRestEvery} envois terminée — pause de ${Math.round(pacing.delayMs / 60000)} min (${Math.round(pacing.delayMs / 1000)}s) avant la vague suivante.`);
+                    } else if (this.jobs.length > 0 && pacing.delayMs > 0) {
                         await new Promise((resolve) => setTimeout(resolve, pacing.delayMs));
                     }
                 } else if (this.jobs.length > 0 && this.sendIntervalMs > 0) {
