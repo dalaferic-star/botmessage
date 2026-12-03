@@ -257,3 +257,118 @@ test('storage — OptOutStore & OutboxQueue (idempotence provider_ref + livraiso
     assert.equal(res.jid, '2290197123456@s.whatsapp.net');
     assert.equal(delivered.length, 1);
 });
+
+test('human-behavior — temps de frappe proportionnel, présence composing/recording et lecture naturelle', async () => {
+    const {
+        computeTypingDurationMs,
+        simulateHumanTyping,
+        simulateHumanIncomingRead
+    } = require('../src/human-behavior');
+
+    const fixedRng = () => 0.5;
+    const shortMs = computeTypingDurationMs('Bonjour', { rng: fixedRng });
+    const longMs = computeTypingDurationMs('A'.repeat(300), { rng: fixedRng });
+    assert.ok(shortMs >= 1800 && shortMs <= 9500);
+    assert.ok(longMs > shortMs && longMs <= 9500);
+
+    const events = [];
+    const sleeps = [];
+    const fakeSock = {
+        presenceSubscribe: async (jid) => events.push(['subscribe', jid]),
+        sendPresenceUpdate: async (state, jid) => events.push([state, jid]),
+        readMessages: async (keys) => events.push(['read', keys.length])
+    };
+
+    const result = await simulateHumanTyping(
+        fakeSock,
+        '2290197123456@s.whatsapp.net',
+        { kind: 'text', text: 'Bonjour cher collègue, voici votre fiche pédagogique APC prête.' },
+        {
+            enabled: true,
+            sleepFn: async (ms) => sleeps.push(ms),
+            rng: fixedRng
+        }
+    );
+    assert.equal(result.simulated, true);
+    assert.equal(result.presenceState, 'composing');
+    assert.equal(events[0][0], 'subscribe');
+    assert.equal(events[1][0], 'composing');
+    assert.equal(events[events.length - 1][0], 'paused');
+    assert.ok(sleeps.length >= 3);
+
+    const audioEvents = [];
+    await simulateHumanTyping(
+        { sendPresenceUpdate: async (state) => audioEvents.push(state) },
+        '2290197123456@s.whatsapp.net',
+        { kind: 'audio' },
+        { enabled: true, sleepFn: async () => {}, rng: fixedRng }
+    );
+    assert.equal(audioEvents[0], 'recording');
+    assert.equal(audioEvents[audioEvents.length - 1], 'paused');
+
+    await simulateHumanIncomingRead(
+        fakeSock,
+        { key: { id: 'm-1', remoteJid: '2290197123456@s.whatsapp.net' } },
+        { enabled: true, sleepFn: async () => {}, rng: fixedRng }
+    );
+    assert.ok(events.some(([kind, count]) => kind === 'read' && count === 1));
+});
+
+test('human-behavior — HumanPacingController (plage horaire Bénin, quotas horaire/journalier, pause inter-lot)', () => {
+    const { HumanPacingController } = require('../src/human-behavior');
+
+    // 02h30 heure du Bénin (01h30 UTC)
+    const nightBenin = Date.UTC(2026, 11, 3, 1, 30, 0);
+    // 10h30 heure du Bénin (09h30 UTC)
+    const dayBenin = Date.UTC(2026, 11, 3, 9, 30, 0);
+
+    const pacing = new HumanPacingController({
+        enabled: true,
+        minInterMessageMs: 10000,
+        maxInterMessageMs: 20000,
+        batchRestEvery: 3,
+        batchRestMinMs: 50000,
+        batchRestMaxMs: 60000,
+        hourlyLimit: 3,
+        dailyLimit: 5,
+        quietHoursEnabled: true,
+        activeHourStart: 7,
+        activeHourEnd: 22,
+        utcOffsetHours: 1,
+        rng: () => 0.5
+    });
+
+    // Campagne bloquée la nuit (02h30 Bénin)
+    const nightCampaign = pacing.checkBeforeSend({ providerRef: 'camp:seg1:u1', isSync: false }, nightBenin);
+    assert.equal(nightCampaign.allowed, false);
+    assert.match(nightCampaign.reason, /quiet_hours/);
+    assert.ok(nightCampaign.waitMs > 0);
+
+    // Réponse interactive ou test admin autorisé même la nuit
+    const nightReply = pacing.checkBeforeSend({ providerRef: 'auto-reply:wamid-1', isSync: false }, nightBenin);
+    assert.equal(nightReply.allowed, true);
+    const nightAdminTest = pacing.checkBeforeSend({ providerRef: 'admin-test:123', isSync: true }, nightBenin);
+    assert.equal(nightAdminTest.allowed, true);
+
+    // En journée : 3 envois autorisés, 3e déclenche la pause inter-lot, 4e bloqué par quota horaire
+    assert.equal(pacing.checkBeforeSend({ providerRef: 'camp:1' }, dayBenin).allowed, true);
+    const p1 = pacing.recordSendAndComputeNextDelayMs(dayBenin);
+    assert.equal(p1.isBatchRest, false);
+    assert.ok(p1.delayMs >= 10000 && p1.delayMs <= 20000);
+
+    const p2 = pacing.recordSendAndComputeNextDelayMs(dayBenin + 15000);
+    assert.equal(p2.isBatchRest, false);
+
+    const p3 = pacing.recordSendAndComputeNextDelayMs(dayBenin + 30000);
+    assert.equal(p3.isBatchRest, true);
+    assert.ok(p3.delayMs >= 50000 && p3.delayMs <= 60000);
+
+    const afterHourlyLimit = pacing.checkBeforeSend({ providerRef: 'camp:4' }, dayBenin + 40000);
+    assert.equal(afterHourlyLimit.allowed, false);
+    assert.match(afterHourlyLimit.reason, /hourly_limit_reached/);
+
+    const stats = pacing.getStats(dayBenin + 40000);
+    assert.equal(stats.sentThisHour, 3);
+    assert.equal(stats.sentToday, 3);
+    assert.equal(stats.withinActiveHours, true);
+});

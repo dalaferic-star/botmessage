@@ -30,8 +30,28 @@ const {
     OptOutStore,
     OutboxQueue
 } = require('./src/storage');
+const {
+    HumanPacingController,
+    isInteractiveJob,
+    simulateHumanIncomingRead,
+    simulateHumanTyping
+} = require('./src/human-behavior');
 
 const config = loadConfig();
+const humanPacing = new HumanPacingController({
+    enabled: config.humanBehaviorEnabled,
+    minInterMessageMs: config.humanMinDelayMs,
+    maxInterMessageMs: config.humanMaxDelayMs,
+    batchRestEvery: config.humanBatchRestEvery,
+    batchRestMinMs: config.humanBatchRestMinMs,
+    batchRestMaxMs: config.humanBatchRestMaxMs,
+    hourlyLimit: config.hourlyOutboundLimit,
+    dailyLimit: config.dailyOutboundLimit,
+    quietHoursEnabled: config.quietHoursEnabled,
+    activeHourStart: config.activeHourStart,
+    activeHourEnd: config.activeHourEnd,
+    utcOffsetHours: config.timezoneUtcOffset
+});
 const app = express();
 app.set('trust proxy', 1);
 
@@ -184,9 +204,19 @@ async function deliverOutboxJob(job) {
 
     const targetJid = await resolveTargetJid(job.phone, job.legacyFallback);
     const messageIds = [];
+    const fastMode = isInteractiveJob(job);
 
     for (const item of job.items) {
         const content = toBaileysMessageContent(item);
+        // Comportement humain : temps de réflexion + « en train d'écrire… » / « enregistre un audio… » proportionnel à la longueur
+        await simulateHumanTyping(sock, targetJid, item, {
+            enabled: config.humanBehaviorEnabled,
+            fastMode,
+            thinkingMinMs: config.humanThinkingMinMs,
+            thinkingMaxMs: config.humanThinkingMaxMs,
+            minTypingMs: config.humanTypingMinMs,
+            maxTypingMs: config.humanTypingMaxMs
+        });
         console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${targetJid}`);
         const sent = await sock.sendMessage(targetJid, content);
         if (sent?.key?.id) {
@@ -209,6 +239,10 @@ const HELP_COMMANDS = new Set(['aide', 'help', '?']);
 async function sendDirectSystemReply(jid, text) {
     if (!sock || !botReady) return;
     try {
+        await simulateHumanTyping(sock, jid, text, {
+            enabled: config.humanBehaviorEnabled,
+            fastMode: true
+        });
         await sock.sendMessage(jid, { text });
     } catch (err) {
         console.warn(`⚠️ Réponse système non envoyée à ${jid} :`, err.message);
@@ -448,6 +482,13 @@ async function connectToWhatsApp() {
 
             console.log(`📩 [${config.appName}] Message entrant (${parsed.messageType}) de ${senderPhone}`);
 
+            // Accusé de lecture naturel (délai humain 0,8s–2,2s avant les coches bleues)
+            simulateHumanIncomingRead(sock, msg, {
+                enabled: config.humanBehaviorEnabled,
+                minReadDelayMs: config.humanReadDelayMinMs,
+                maxReadDelayMs: config.humanReadDelayMaxMs
+            }).catch(() => { });
+
             // 6. Transmission au backend IA EDU-IA BENIN
             if (config.webhookUrl) {
                 sendWebhook({
@@ -573,8 +614,10 @@ app.get('/health', (req, res) => {
             benin10Digits: true,
             asyncOutbox: true,
             messageDeduplication: true,
+            humanBehavior: config.humanBehaviorEnabled,
             userRateLimitPerMin: config.userRateLimitPerMin
-        }
+        },
+        antiBan: humanPacing.getStats()
     });
 });
 
@@ -752,7 +795,8 @@ app.post('/api/send-message', apiRateLimitMiddleware, checkApiSecret, async (req
             providerRef: providerRef ? String(providerRef) : null,
             phone: formatted.full,
             legacyFallback: formatted.legacyFallback,
-            items
+            items,
+            isSync: wantSync
         });
 
         if (duplicate) {
@@ -841,6 +885,7 @@ async function bootstrap() {
         dbContext,
         sendIntervalMs: config.sendIntervalMs,
         maxRetries: config.maxQueueRetries,
+        pacingController: humanPacing,
         sender: deliverOutboxJob,
         onJobStatus: async ({ job, status, result, error }) => {
             if (!job.providerRef) return;

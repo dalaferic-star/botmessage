@@ -75,6 +75,25 @@ function loadConfig() {
         sendIntervalMs: parsePositiveInt(process.env.SEND_INTERVAL_MS, 1500),
         maxQueueRetries: parsePositiveInt(process.env.MAX_QUEUE_RETRIES, 3),
         dedupeTtlMs: parsePositiveInt(process.env.DEDUPE_TTL_MS, 10 * 60 * 1000), // 10 min
+        // Comportement humain & protection anti-ban WhatsApp
+        humanBehaviorEnabled: process.env.HUMAN_BEHAVIOR_ENABLED !== 'false',
+        humanReadDelayMinMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MIN_MS, 800),
+        humanReadDelayMaxMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MAX_MS, 2200),
+        humanThinkingMinMs: parsePositiveInt(process.env.HUMAN_THINKING_MIN_MS, 1000),
+        humanThinkingMaxMs: parsePositiveInt(process.env.HUMAN_THINKING_MAX_MS, 2800),
+        humanTypingMinMs: parsePositiveInt(process.env.HUMAN_TYPING_MIN_MS, 1800),
+        humanTypingMaxMs: parsePositiveInt(process.env.HUMAN_TYPING_MAX_MS, 9500),
+        humanMinDelayMs: parsePositiveInt(process.env.HUMAN_MIN_DELAY_MS, 10000),
+        humanMaxDelayMs: parsePositiveInt(process.env.HUMAN_MAX_DELAY_MS, 26000),
+        humanBatchRestEvery: parsePositiveInt(process.env.HUMAN_BATCH_REST_EVERY, 12),
+        humanBatchRestMinMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MIN_MS, 45000),
+        humanBatchRestMaxMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MAX_MS, 95000),
+        hourlyOutboundLimit: parsePositiveInt(process.env.HOURLY_OUTBOUND_LIMIT, 35),
+        dailyOutboundLimit: parsePositiveInt(process.env.DAILY_OUTBOUND_LIMIT, 120),
+        quietHoursEnabled: process.env.QUIET_HOURS_ENABLED !== 'false',
+        activeHourStart: parsePositiveInt(process.env.ACTIVE_HOUR_START, 7),
+        activeHourEnd: parsePositiveInt(process.env.ACTIVE_HOUR_END, 22),
+        timezoneUtcOffset: parsePositiveInt(process.env.TIMEZONE_UTC_OFFSET, 1), // Bénin WAT = UTC+1
         // Keep-alive (Render / PaaS)
         renderExternalUrl: (process.env.RENDER_EXTERNAL_URL || '').trim(),
         keepAliveEnabled: process.env.ENABLE_KEEP_ALIVE !== 'false',

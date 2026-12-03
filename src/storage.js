@@ -427,19 +427,21 @@ class OptOutStore {
  * et tentatives bornées avec backoff exponentiel.
  */
 class OutboxQueue {
-    constructor({ sessionId, dbContext, sendIntervalMs = 1500, maxRetries = 3, sender, onJobStatus }) {
+    constructor({ sessionId, dbContext, sendIntervalMs = 1500, maxRetries = 3, sender, onJobStatus, pacingController = null }) {
         this.sessionId = sessionId;
         this.dbContext = dbContext;
         this.sendIntervalMs = sendIntervalMs;
         this.maxRetries = maxRetries;
         this.sender = sender;
         this.onJobStatus = onJobStatus;
+        this.pacingController = pacingController;
 
         this.jobs = [];
         this.providerRefIndex = new Map();
         this.waiters = new Map();
         this.processing = false;
         this.paused = false;
+        this.resumeTimer = null;
     }
 
     async init() {
@@ -486,7 +488,7 @@ class OutboxQueue {
         }
     }
 
-    async enqueue({ providerRef = null, phone, legacyFallback = null, items }) {
+    async enqueue({ providerRef = null, phone, legacyFallback = null, items, isSync = false }) {
         // 1. Idempotence sur provider_ref
         if (providerRef) {
             const existingMem = this.providerRefIndex.get(providerRef);
@@ -522,6 +524,7 @@ class OutboxQueue {
             phone,
             legacyFallback: legacyFallback || null,
             items,
+            isSync: Boolean(isSync),
             status: 'pending',
             attempts: 0
         };
@@ -584,14 +587,38 @@ class OutboxQueue {
 
         try {
             while (this.jobs.length > 0 && !this.paused) {
+                const nextJob = this.jobs[0];
+
+                // Contrôle anti-ban : plage horaire humaine (Bénin) & quotas horaire/journalier
+                if (this.pacingController) {
+                    const gate = this.pacingController.checkBeforeSend(nextJob);
+                    if (!gate.allowed) {
+                        const waitSec = Math.round(gate.waitMs / 1000);
+                        console.log(`🛡️ [Anti-Ban] File mise en pause (${gate.reason}) — reprise automatique dans ${waitSec}s.`);
+                        if (this.resumeTimer) clearTimeout(this.resumeTimer);
+                        // Limiter le timer individuel à 30 min max pour éviter tout overflow Node
+                        const scheduleMs = Math.min(gate.waitMs, 30 * 60 * 1000);
+                        this.resumeTimer = setTimeout(() => {
+                            this.resumeTimer = null;
+                            this.trigger();
+                        }, scheduleMs);
+                        if (typeof this.resumeTimer.unref === 'function') {
+                            this.resumeTimer.unref();
+                        }
+                        break;
+                    }
+                }
+
                 const job = this.jobs.shift();
                 job.status = 'processing';
                 job.attempts += 1;
                 await this._updateDbStatus(job, 'processing', null);
 
+                let sentSuccessfully = false;
                 try {
                     const result = await this.sender(job);
                     job.status = 'sent';
+                    sentSuccessfully = true;
                     await this._updateDbStatus(job, 'sent', null);
 
                     const waiter = this.waiters.get(job.id);
@@ -639,7 +666,16 @@ class OutboxQueue {
                     }
                 }
 
-                if (this.jobs.length > 0 && this.sendIntervalMs > 0) {
+                // Pause humaine aléatoire (jitter) + pause longue périodique par lot entre deux destinataires
+                if (sentSuccessfully && this.pacingController) {
+                    const pacing = this.pacingController.recordSendAndComputeNextDelayMs();
+                    if (this.jobs.length > 0 && pacing.delayMs > 0) {
+                        if (pacing.isBatchRest) {
+                            console.log(`☕ [Anti-Ban] Pause naturelle inter-lot de ${Math.round(pacing.delayMs / 1000)}s avant le prochain destinataire.`);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, pacing.delayMs));
+                    }
+                } else if (this.jobs.length > 0 && this.sendIntervalMs > 0) {
                     await new Promise((resolve) => setTimeout(resolve, this.sendIntervalMs));
                 }
             }
