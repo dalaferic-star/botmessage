@@ -37,6 +37,11 @@ const {
     simulateHumanIncomingRead,
     simulateHumanTyping
 } = require('./src/human-behavior');
+const {
+    createInstanceId,
+    classifyDisconnectAction,
+    SessionLeaseManager
+} = require('./src/session-resilience');
 
 const config = loadConfig();
 const globalSendGate = new GlobalHumanSendGate({
@@ -124,15 +129,23 @@ class BoundedCache {
 const msgRetryCounterCache = new BoundedCache(200);
 
 // ── État global ────────────────────────────────────────────────────────────
+const instanceId = createInstanceId();
 let sock = null;
 let botReady = false;
 let currentQrCode = null;
 let isShuttingDown = false;
+let isConnecting = false;
 let authStateInstance = null;
 let reconnectAttempts = 0;
+let consecutive401Count = 0;
+let lastDisconnectCode = null;
+let lastDisconnectReason = null;
+let lastConnectedAt = null;
 let reconnectTimer = null;
+let watchdogTimer = null;
 
 let dbContext = { pool: null, active: false, status: 'Initialisation...' };
+let sessionLease = null;
 let optOutStore = null;
 let outboxQueue = null;
 
@@ -304,32 +317,47 @@ async function handleSystemCommand(normalizedText, remoteJid, senderPhone) {
     return false;
 }
 
-// ── Reconnexion avec backoff exponentiel ───────────────────────────────────
-function scheduleReconnect(isLogout = false) {
+// ── Reconnexion résiliente avec backoff exponentiel & garde-fou bail ───────
+function scheduleReconnect({ resetBackoff = false, explicitDelayMs = null, reason = '' } = {}) {
     if (isShuttingDown) return;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-
-    if (isLogout) {
-        reconnectAttempts = 0;
-        console.log('🔄 Génération automatique d\'un nouveau QR Code dans 5s...');
-        reconnectTimer = setTimeout(connectToWhatsApp, 5000);
+    if (sessionLease && !sessionLease.ownsLease) {
+        console.log('ℹ️ Reconnexion ignorée : une nouvelle instance Render détient désormais le bail.');
         return;
     }
+    if (reconnectTimer) clearTimeout(reconnectTimer);
 
-    reconnectAttempts++;
-    const delay = Math.min(3000 * Math.pow(2, reconnectAttempts - 1), 60000);
-    console.log(`🔄 Reconnexion automatique dans ${Math.round(delay / 1000)}s (tentative #${reconnectAttempts})...`);
-    reconnectTimer = setTimeout(connectToWhatsApp, delay);
+    if (resetBackoff) {
+        reconnectAttempts = 0;
+    } else {
+        reconnectAttempts++;
+    }
+
+    const delay =
+        typeof explicitDelayMs === 'number' && explicitDelayMs >= 0
+            ? explicitDelayMs
+            : Math.min(3000 * Math.pow(2, Math.max(0, reconnectAttempts - 1)), 60000);
+
+    console.log(
+        `🔄 Reconnexion automatique dans ${Math.round(delay / 1000)}s (tentative #${Math.max(1, reconnectAttempts)}${reason ? `, motif: ${reason}` : ''})...`
+    );
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToWhatsApp().catch((e) => {
+            console.error('⚠️ Échec tentative reconnexion WhatsApp :', e.message);
+            scheduleReconnect({ reason: 'connect_error' });
+        });
+    }, delay);
 }
 
-// ── Connexion socket WhatsApp ──────────────────────────────────────────────
-async function connectToWhatsApp() {
-    if (isShuttingDown) return;
+// ── Arrêt silencieux du socket lorsqu'une nouvelle instance prend le relais ─
+async function stepDownAsSupersededInstance() {
+    botReady = false;
+    currentQrCode = null;
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
-
+    if (outboxQueue) outboxQueue.pause();
     if (sock) {
         try {
             sock.ev.removeAllListeners();
@@ -337,200 +365,298 @@ async function connectToWhatsApp() {
         } catch (e) { }
         sock = null;
     }
+}
 
-    authStateInstance = await useHybridAuthState({
-        sessionId: config.sessionId,
-        authDir: config.authDir,
-        dbContext
-    });
-
-    const { state, saveCreds, clearState } = authStateInstance;
-
-    if (state.creds) {
-        const hasIdentity = Boolean(state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId);
-        console.log(`🔍 Session "${config.sessionId}" : ${hasIdentity ? 'identité active' : 'session vierge (QR requis)'}`);
+// ── Connexion socket WhatsApp ──────────────────────────────────────────────
+async function connectToWhatsApp() {
+    if (isShuttingDown || isConnecting) return;
+    if (sessionLease && !sessionLease.ownsLease) {
+        console.log('ℹ️ Connexion ignorée : bail cédé à une instance plus récente.');
+        return;
+    }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
     }
 
-    let version = [2, 3000, 1015901307];
+    isConnecting = true;
     try {
-        const vInfo = await fetchLatestBaileysVersion();
-        if (vInfo?.version) version = vInfo.version;
-    } catch (e) {
-        console.log('ℹ️ Version Baileys par défaut utilisée.');
-    }
-
-    console.log(`🔌 Initialisation socket ${config.appName} (v${version.join('.')})...`);
-
-    sock = makeWASocket({
-        version,
-        auth: state,
-        logger: pino({ level: 'silent' }),
-        printQRInTerminal: false,
-        browser: Browsers.macOS('Desktop'),
-        connectTimeoutMs: 30_000,
-        defaultQueryTimeoutMs: 30_000,
-        retryRequestDelayMs: 2500,
-        markOnlineOnConnect: false,
-        keepAliveIntervalMs: 25_000,
-        syncFullHistory: false,
-        shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
-        msgRetryCounterCache,
-        getMessage: async () => undefined
-    });
-
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-        if (isShuttingDown) return;
-
-        if (qr) {
-            currentQrCode = qr;
-            console.log(`📱 Nouveau QR Code prêt pour ${config.appName} — ouvrez la route protégée /qr pour scanner.`);
+        if (sock) {
+            try {
+                sock.ev.removeAllListeners();
+                sock.end(undefined);
+            } catch (e) { }
+            sock = null;
         }
 
-        if (connection === 'open') {
-            botReady = true;
-            currentQrCode = null;
-            reconnectAttempts = 0;
-            console.log(`✅ ${config.appName} WhatsApp connecté et opérationnel.`);
-            outboxQueue.resume();
+        authStateInstance = await useHybridAuthState({
+            sessionId: config.sessionId,
+            authDir: config.authDir,
+            dbContext,
+            canWriteDb: () => !sessionLease || sessionLease.ownsLease
+        });
+
+        const { state, saveCreds, clearState } = authStateInstance;
+
+        if (state.creds) {
+            const hasIdentity = Boolean(state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId);
+            console.log(`🔍 Session "${config.sessionId}" : ${hasIdentity ? 'identité active (reconnexion sans QR)' : 'session vierge (QR requis)'}`);
         }
 
-        if (connection === 'close') {
-            botReady = false;
-            outboxQueue.pause();
+        let version = [2, 3000, 1015901307];
+        try {
+            const vInfo = await fetchLatestBaileysVersion();
+            if (vInfo?.version) version = vInfo.version;
+        } catch (e) {
+            console.log('ℹ️ Version Baileys par défaut utilisée.');
+        }
 
-            if (isShuttingDown) {
-                console.log('🛑 Connexion fermée suite à l\'arrêt propre.');
-                return;
+        console.log(`🔌 Initialisation socket ${config.appName} (v${version.join('.')}, instance=${instanceId})...`);
+
+        sock = makeWASocket({
+            version,
+            auth: state,
+            logger: pino({ level: 'silent' }),
+            printQRInTerminal: false,
+            browser: Browsers.macOS('Desktop'),
+            connectTimeoutMs: 30_000,
+            defaultQueryTimeoutMs: 30_000,
+            retryRequestDelayMs: 2500,
+            markOnlineOnConnect: false,
+            keepAliveIntervalMs: 25_000,
+            syncFullHistory: false,
+            shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
+            msgRetryCounterCache,
+            getMessage: async () => undefined
+        });
+
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+            if (isShuttingDown) return;
+
+            if (qr) {
+                currentQrCode = qr;
+                console.log(`📱 Nouveau QR Code prêt pour ${config.appName} — scannez depuis l'espace SuperAdmin ou /qr.`);
             }
 
-            const code = lastDisconnect?.error?.output?.statusCode;
-            const msg = lastDisconnect?.error?.message || '';
-            console.log(`❌ Connexion fermée (code: ${code}, msg: ${msg})`);
-
-            const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
-            const isExplicitLogout = (
-                code === DisconnectReason.loggedOut ||
-                code === DisconnectReason.badSession ||
-                code === 401 ||
-                code === 403 ||
-                code === 405 ||
-                code === 411
-            );
-
-            if (isReplaced) {
-                console.log('⚠️ Connexion remplacée par une autre instance. Arrêt de la reconnexion automatique.');
-                return;
-            }
-
-            if (isExplicitLogout) {
-                console.log(`⚠️ Session déconnectée (code: ${code}). Réinitialisation de l'état...`);
-                if (clearState) {
-                    await clearState();
+            if (connection === 'open') {
+                botReady = true;
+                currentQrCode = null;
+                reconnectAttempts = 0;
+                consecutive401Count = 0;
+                lastConnectedAt = new Date().toISOString();
+                console.log(`✅ ${config.appName} WhatsApp connecté et opérationnel (instance=${instanceId}).`);
+                outboxQueue.resume();
+                // Sauvegarder immédiatement les creds à l'ouverture si nous détenons le bail
+                if (!sessionLease || sessionLease.ownsLease) {
+                    saveCreds().catch(() => { });
                 }
-                msgRetryCounterCache.flushAll();
-                scheduleReconnect(true);
-            } else {
-                scheduleReconnect(false);
-            }
-        }
-    });
-
-    // ── Messages entrants multimodaux avec déduplication, opt-out et rate-limit ──
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-
-        for (const msg of messages) {
-            const remoteJid = msg?.key?.remoteJid;
-            const messageId = msg?.key?.id;
-
-            if (!remoteJid || msg.key.fromMe || remoteJid.endsWith('@broadcast') || remoteJid === 'status@broadcast') {
-                continue;
             }
 
-            // 1. Déduplication anti-boucle par messageId
-            if (messageId) {
-                if (incomingDedupeCache.has(messageId)) {
+            if (connection === 'close') {
+                botReady = false;
+                outboxQueue.pause();
+
+                if (isShuttingDown) {
+                    console.log('🛑 Connexion fermée suite à l\'arrêt propre.');
+                    return;
+                }
+
+                const code = lastDisconnect?.error?.output?.statusCode;
+                const msg = lastDisconnect?.error?.message || '';
+                lastDisconnectCode = code ?? null;
+                lastDisconnectReason = msg || null;
+                console.log(`❌ Connexion fermée (code: ${code}, msg: ${msg})`);
+
+                // Vérifier le bail distribué en base avant toute décision (crucial lors d'un déploiement Render)
+                const ownsLease = sessionLease ? await sessionLease.verifyOwnership() : true;
+                if (code === DisconnectReason.loggedOut || code === 401) {
+                    consecutive401Count += 1;
+                } else {
+                    consecutive401Count = 0;
+                }
+
+                const decision = classifyDisconnectAction({
+                    statusCode: code,
+                    errorMessage: msg,
+                    consecutive401Count,
+                    ownsLease
+                });
+
+                if (decision.action === 'step_down') {
+                    console.log('🤝 Déconnexion 440 : une nouvelle instance Render a pris le relais — session préservée.');
+                    await stepDownAsSupersededInstance();
+                    return;
+                }
+
+                if (decision.action === 'reset_and_qr' && decision.clearSession) {
+                    console.log(`⚠️ Session révoquée par WhatsApp (${decision.reason}). Réinitialisation pour nouveau QR Code...`);
+                    consecutive401Count = 0;
+                    if (clearState) {
+                        await clearState();
+                    }
+                    msgRetryCounterCache.flushAll();
+                    sendWebhook({
+                        event: 'session_logged_out',
+                        code,
+                        reason: decision.reason,
+                        timestamp: Math.floor(Date.now() / 1000)
+                    }).catch(() => { });
+                    scheduleReconnect({
+                        resetBackoff: true,
+                        explicitDelayMs: decision.delayMs,
+                        reason: decision.reason
+                    });
+                    return;
+                }
+
+                if (decision.action === 'verify_then_reset') {
+                    console.log('🛡️ Premier code 401 détecté : nouvelle tentative sans effacer la session PostgreSQL (protection anti-faux-positif déploiement)...');
+                    scheduleReconnect({
+                        resetBackoff: false,
+                        explicitDelayMs: decision.delayMs,
+                        reason: decision.reason
+                    });
+                    return;
+                }
+
+                // Reconnexion automatique en conservant INTÉGRALEMENT la session PostgreSQL
+                scheduleReconnect({
+                    resetBackoff: decision.action === 'reconnect_fast',
+                    explicitDelayMs: decision.delayMs,
+                    reason: decision.reason
+                });
+            }
+        });
+
+        // ── Messages entrants multimodaux avec déduplication, opt-out et rate-limit ──
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify') return;
+
+            for (const msg of messages) {
+                const remoteJid = msg?.key?.remoteJid;
+                const messageId = msg?.key?.id;
+
+                if (!remoteJid || msg.key.fromMe || remoteJid.endsWith('@broadcast') || remoteJid === 'status@broadcast') {
                     continue;
                 }
-                incomingDedupeCache.set(messageId, true);
-            }
 
-            const senderPhone = extractPhoneFromJid(remoteJid);
-
-            // 2. Parsing multimodal (texte, note vocale/audio, image, PDF/document, réponse interactive)
-            const parsed = await parseIncomingMessage(msg, sock, {
-                enableMediaDownload: config.enableMediaDownload,
-                maxMediaBytes: config.maxMediaBytes
-            });
-
-            if (parsed.messageType === 'unknown' && !parsed.text && !parsed.media) {
-                continue;
-            }
-
-            const normalizedCmd = (parsed.text || '').trim().toLowerCase();
-
-            // 3. Commandes système (STOP / START / AIDE)
-            if (normalizedCmd && await handleSystemCommand(normalizedCmd, remoteJid, senderPhone)) {
-                continue;
-            }
-
-            // 4. Ignorer les utilisateurs désinscrits tant qu'ils n'ont pas renvoyé START
-            if (optOutStore.isOptedOut(senderPhone)) {
-                continue;
-            }
-
-            // 5. Limitation de débit par apprenant (qualité de service & anti-boucle)
-            const rateResult = userRateLimiter.check(senderPhone || remoteJid);
-            if (!rateResult.allowed) {
-                console.warn(`⏱️ Quota par minute atteint pour ${senderPhone} (retry dans ${rateResult.retryAfterSec}s).`);
-                if (rateResult.shouldNotify) {
-                    await sendDirectSystemReply(
-                        remoteJid,
-                        `⏳ Vous avez envoyé plusieurs messages rapidement. Merci de patienter ${rateResult.retryAfterSec} seconde(s) avant votre prochaine question à *${config.appName}*.`
-                    );
+                // 1. Déduplication anti-boucle par messageId
+                if (messageId) {
+                    if (incomingDedupeCache.has(messageId)) {
+                        continue;
+                    }
+                    incomingDedupeCache.set(messageId, true);
                 }
-                continue;
-            }
 
-            console.log(`📩 [${config.appName}] Message entrant (${parsed.messageType}) de ${senderPhone}`);
+                const senderPhone = extractPhoneFromJid(remoteJid);
 
-            // Accusé de lecture naturel (délai humain 0,8s–2,2s avant les coches bleues)
-            simulateHumanIncomingRead(sock, msg, {
-                enabled: config.humanBehaviorEnabled,
-                minReadDelayMs: config.humanReadDelayMinMs,
-                maxReadDelayMs: config.humanReadDelayMaxMs
-            }).catch(() => { });
+                // 2. Parsing multimodal (texte, note vocale/audio, image, PDF/document, réponse interactive)
+                const parsed = await parseIncomingMessage(msg, sock, {
+                    enableMediaDownload: config.enableMediaDownload,
+                    maxMediaBytes: config.maxMediaBytes
+                });
 
-            // 6. Transmission au backend IA EDU-IA BENIN
-            if (config.webhookUrl) {
-                sendWebhook({
-                    event: 'message_received',
-                    messageId: messageId || null,
-                    from: remoteJid,
-                    phone: senderPhone,
-                    pushName: msg.pushName || '',
-                    messageType: parsed.messageType,
-                    text: parsed.text,
-                    interactive: parsed.interactive,
-                    media: parsed.media,
-                    timestamp: msg.messageTimestamp
+                if (parsed.messageType === 'unknown' && !parsed.text && !parsed.media) {
+                    continue;
+                }
+
+                const normalizedCmd = (parsed.text || '').trim().toLowerCase();
+
+                // 3. Commandes système (STOP / START / AIDE)
+                if (normalizedCmd && await handleSystemCommand(normalizedCmd, remoteJid, senderPhone)) {
+                    continue;
+                }
+
+                // 4. Ignorer les utilisateurs désinscrits tant qu'ils n'ont pas renvoyé START
+                if (optOutStore.isOptedOut(senderPhone)) {
+                    continue;
+                }
+
+                // 5. Limitation de débit par apprenant (qualité de service & anti-boucle)
+                const rateResult = userRateLimiter.check(senderPhone || remoteJid);
+                if (!rateResult.allowed) {
+                    console.warn(`⏱️ Quota par minute atteint pour ${senderPhone} (retry dans ${rateResult.retryAfterSec}s).`);
+                    if (rateResult.shouldNotify) {
+                        await sendDirectSystemReply(
+                            remoteJid,
+                            `⏳ Vous avez envoyé plusieurs messages rapidement. Merci de patienter ${rateResult.retryAfterSec} seconde(s) avant votre prochaine question à *${config.appName}*.`
+                        );
+                    }
+                    continue;
+                }
+
+                console.log(`📩 [${config.appName}] Message entrant (${parsed.messageType}) de ${senderPhone}`);
+
+                // Accusé de lecture naturel (délai humain 0,8s–2,2s avant les coches bleues)
+                simulateHumanIncomingRead(sock, msg, {
+                    enabled: config.humanBehaviorEnabled,
+                    minReadDelayMs: config.humanReadDelayMinMs,
+                    maxReadDelayMs: config.humanReadDelayMaxMs
                 }).catch(() => { });
+
+                // 6. Transmission au backend IA EDU-IA BENIN
+                if (config.webhookUrl) {
+                    sendWebhook({
+                        event: 'message_received',
+                        messageId: messageId || null,
+                        from: remoteJid,
+                        phone: senderPhone,
+                        pushName: msg.pushName || '',
+                        messageType: parsed.messageType,
+                        text: parsed.text,
+                        interactive: parsed.interactive,
+                        media: parsed.media,
+                        timestamp: msg.messageTimestamp
+                    }).catch(() => { });
+                }
             }
-        }
-    });
+        });
 
-    sock.ev.on('creds.update', async () => {
-        try {
-            await saveCreds();
-        } catch (err) {
-            console.error('⚠️ Erreur sauvegarde creds :', err.message);
-        }
-    });
+        sock.ev.on('creds.update', async () => {
+            if (sessionLease && !sessionLease.ownsLease) return;
+            try {
+                await saveCreds();
+            } catch (err) {
+                console.error('⚠️ Erreur sauvegarde creds :', err.message);
+            }
+        });
 
-    sock.ev.on('error', (error) => {
-        console.error('❌ Erreur socket WhatsApp (non fatale) :', error?.message || error);
-    });
+        sock.ev.on('error', (error) => {
+            console.error('❌ Erreur socket WhatsApp (non fatale) :', error?.message || error);
+        });
+    } finally {
+        isConnecting = false;
+    }
+}
+
+// ── Chien de garde (auto-reconnexion si socket gelé ou silencieusement fermé) ─
+function startConnectionWatchdog() {
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    watchdogTimer = setInterval(() => {
+        if (isShuttingDown || isConnecting) return;
+        if (sessionLease && !sessionLease.ownsLease) return;
+
+        // Cas 1 : socket marqué prêt mais WebSocket silencieusement fermé (readyState 2=CLOSING, 3=CLOSED)
+        const wsState = sock?.ws?.readyState;
+        if (botReady && typeof wsState === 'number' && wsState >= 2) {
+            console.warn(`🩺 [Watchdog] WebSocket fermé silencieusement (readyState=${wsState}) — reconnexion automatique.`);
+            botReady = false;
+            if (outboxQueue) outboxQueue.pause();
+            scheduleReconnect({ resetBackoff: true, explicitDelayMs: 2000, reason: 'watchdog_stale_ws' });
+            return;
+        }
+
+        // Cas 2 : ni connecté, ni en attente de QR, ni timer de reconnexion armé → relancer automatiquement
+        if (!botReady && !currentQrCode && !reconnectTimer) {
+            console.warn('🩺 [Watchdog] Bot inactif sans reconnexion planifiée — relance automatique...');
+            scheduleReconnect({ resetBackoff: false, explicitDelayMs: 3000, reason: 'watchdog_idle_recovery' });
+        }
+    }, config.watchdogIntervalMs);
+
+    if (typeof watchdogTimer.unref === 'function') {
+        watchdogTimer.unref();
+    }
 }
 
 // ── Arrêt propre ───────────────────────────────────────────────────────────
@@ -550,12 +676,20 @@ function handleShutdown(signal) {
         reconnectTimer = null;
     }
 
+    if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+    }
+
     if (outboxQueue) {
         outboxQueue.pause();
     }
 
     const shutdownAsync = async () => {
-        if (authStateInstance?.saveCreds) {
+        // Ne flusher les creds vers PostgreSQL QUE si cette instance détient encore le bail
+        // (empêche un ancien conteneur Render en cours d'arrêt d'écraser les nouvelles clés du nouveau conteneur).
+        const stillOwner = sessionLease ? await sessionLease.verifyOwnership().catch(() => false) : true;
+        if (stillOwner && authStateInstance?.saveCreds) {
             try {
                 await authStateInstance.saveCreds();
             } catch (e) { }
@@ -566,11 +700,18 @@ function handleShutdown(signal) {
                 sock.ev.removeAllListeners();
                 sock.end(undefined);
             } catch (e) { }
+            sock = null;
         }
 
         if (authStateInstance?.flushPendingWrites) {
             try {
                 await authStateInstance.flushPendingWrites();
+            } catch (e) { }
+        }
+
+        if (sessionLease) {
+            try {
+                await sessionLease.release();
             } catch (e) { }
         }
 
@@ -634,6 +775,15 @@ app.get('/health', (req, res) => {
             ...humanPacing.getStats(),
             alwaysSimulateTyping: config.humanBehaviorEnabled,
             globalSendGate: globalSendGate.getStats()
+        },
+        sessionResilience: {
+            instanceId,
+            ownsLease: sessionLease ? sessionLease.ownsLease : true,
+            lastConnectedAt,
+            lastDisconnectCode,
+            lastDisconnectReason,
+            reconnectAttempts,
+            watchdogIntervalSec: Math.round(config.watchdogIntervalMs / 1000)
         }
     });
 });
@@ -744,7 +894,13 @@ app.post('/reset-session', checkAdminSecret, async (req, res) => {
     console.log(`🔄 Réinitialisation de session demandée pour ${config.sessionId}...`);
     botReady = false;
     currentQrCode = null;
+    consecutive401Count = 0;
+    reconnectAttempts = 0;
     if (outboxQueue) outboxQueue.pause();
+
+    if (sessionLease && !sessionLease.ownsLease) {
+        await sessionLease.claimOwnership().catch(() => { });
+    }
 
     if (sock) {
         try {
@@ -894,6 +1050,15 @@ async function bootstrap() {
     dbContext = await initDatabase(config.pgConfig);
     console.log(`🗄️ Stockage : ${dbContext.status}`);
 
+    sessionLease = new SessionLeaseManager({
+        sessionId: config.sessionId,
+        instanceId,
+        dbContext,
+        handoverWaitMs: config.deployHandoverWaitMs,
+        heartbeatIntervalMs: config.leaseHeartbeatMs,
+        onLeaseLost: stepDownAsSupersededInstance
+    });
+
     optOutStore = new OptOutStore({ sessionId: config.sessionId, dbContext });
     await optOutStore.init();
 
@@ -922,7 +1087,7 @@ async function bootstrap() {
     await outboxQueue.init();
 
     app.listen(config.port, () => {
-        console.log(`🚀 ${config.appName} WhatsApp Bot — port ${config.port} (session: ${config.sessionId})`);
+        console.log(`🚀 ${config.appName} WhatsApp Bot — port ${config.port} (session: ${config.sessionId}, instance: ${instanceId})`);
 
         if (config.renderExternalUrl && config.keepAliveEnabled) {
             const KEEP_ALIVE_INTERVAL = 9 * 60 * 1000;
@@ -938,9 +1103,13 @@ async function bootstrap() {
         }
     });
 
+    // Passation propre avec l'éventuel ancien conteneur Render avant d'ouvrir la socket WhatsApp
+    await sessionLease.claimOwnership();
+    startConnectionWatchdog();
+
     await connectToWhatsApp().catch((e) => {
         console.error('⚠️ Avertissement démarrage WhatsApp :', e.message);
-        scheduleReconnect(false);
+        scheduleReconnect({ reason: 'bootstrap_error' });
     });
 }
 

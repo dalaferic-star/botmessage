@@ -19,9 +19,9 @@ function getPgConfig() {
         return {
             connectionString: dbUrl,
             ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-            max: parsePositiveInt(process.env.PG_POOL_MAX, 3),
-            idleTimeoutMillis: 5000,
-            connectionTimeoutMillis: 5000
+            max: parsePositiveInt(process.env.PG_POOL_MAX, 4),
+            idleTimeoutMillis: 20000,
+            connectionTimeoutMillis: parsePositiveInt(process.env.PG_CONNECT_TIMEOUT_MS, 20000)
         };
     }
 
@@ -42,9 +42,9 @@ function getPgConfig() {
             database,
             port,
             ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-            max: parsePositiveInt(process.env.PG_POOL_MAX, 3),
-            idleTimeoutMillis: 5000,
-            connectionTimeoutMillis: 5000
+            max: parsePositiveInt(process.env.PG_POOL_MAX, 4),
+            idleTimeoutMillis: 20000,
+            connectionTimeoutMillis: parsePositiveInt(process.env.PG_CONNECT_TIMEOUT_MS, 20000)
         };
     }
 
@@ -96,9 +96,12 @@ function loadConfig() {
         activeHourStart: parsePositiveInt(process.env.ACTIVE_HOUR_START, 7),
         activeHourEnd: parsePositiveInt(process.env.ACTIVE_HOUR_END, 22),
         timezoneUtcOffset: parsePositiveInt(process.env.TIMEZONE_UTC_OFFSET, 1), // Bénin WAT = UTC+1
-        // Keep-alive (Render / PaaS)
+        // Keep-alive & résilience session (Render / NeonDB)
         renderExternalUrl: (process.env.RENDER_EXTERNAL_URL || '').trim(),
         keepAliveEnabled: process.env.ENABLE_KEEP_ALIVE !== 'false',
+        deployHandoverWaitMs: parsePositiveInt(process.env.DEPLOY_HANDOVER_WAIT_MS, 6000),
+        leaseHeartbeatMs: parsePositiveInt(process.env.LEASE_HEARTBEAT_MS, 8000),
+        watchdogIntervalMs: parsePositiveInt(process.env.WATCHDOG_INTERVAL_MS, 45000),
         // Database
         pgConfig: getPgConfig()
     };

@@ -434,3 +434,133 @@ test('human-behavior — GlobalHumanSendGate sérialise tous les envois (>= 5s e
     assert.equal(gate.getStats().totalSerializedSends, 3);
     assert.equal(gate.getStats().minDifferentRecipientGapSec, 5);
 });
+
+test('session-resilience — classifyDisconnectAction ne détruit JAMAIS la session sur 405/500/403/440 et gère le 401 en 2 étapes', () => {
+    const { classifyDisconnectAction } = require('../src/session-resilience');
+
+    // Erreurs transitoires (anciennement destructrices !) : jamais d'effacement
+    for (const code of [405, 403, 411, 500, 408, 428, 503]) {
+        const res = classifyDisconnectAction({ statusCode: code, ownsLease: true });
+        assert.equal(res.clearSession, false, `code ${code} ne doit jamais effacer la session`);
+        assert.equal(res.action, 'reconnect_backoff');
+    }
+
+    // 515 restartRequired -> reconnexion rapide
+    const restart515 = classifyDisconnectAction({ statusCode: 515, ownsLease: true });
+    assert.equal(restart515.action, 'reconnect_fast');
+    assert.equal(restart515.clearSession, false);
+    assert.equal(restart515.delayMs, 2000);
+
+    // 440 alors qu'une nouvelle instance Render détient le bail -> step_down silencieux sans effacer
+    const replacedOld = classifyDisconnectAction({ statusCode: 440, ownsLease: false });
+    assert.equal(replacedOld.action, 'step_down');
+    assert.equal(replacedOld.clearSession, false);
+
+    // 440 alors que NOUS détenons toujours le bail -> reconnexion automatique (ne reste plus mort !)
+    const replacedOwner = classifyDisconnectAction({ statusCode: 440, ownsLease: true });
+    assert.equal(replacedOwner.action, 'reconnect_backoff');
+    assert.equal(replacedOwner.clearSession, false);
+    assert.ok(replacedOwner.delayMs >= 5000);
+
+    // 1er 401 -> revérifier sans effacer ; 2e 401 -> reset + nouveau QR
+    const first401 = classifyDisconnectAction({ statusCode: 401, consecutive401Count: 1, ownsLease: true });
+    assert.equal(first401.action, 'verify_then_reset');
+    assert.equal(first401.clearSession, false);
+
+    const second401 = classifyDisconnectAction({ statusCode: 401, consecutive401Count: 2, ownsLease: true });
+    assert.equal(second401.action, 'reset_and_qr');
+    assert.equal(second401.clearSession, true);
+
+    const deviceRemoved = classifyDisconnectAction({
+        statusCode: 401,
+        errorMessage: 'device_removed',
+        consecutive401Count: 1,
+        ownsLease: true
+    });
+    assert.equal(deviceRemoved.action, 'reset_and_qr');
+    assert.equal(deviceRemoved.clearSession, true);
+});
+
+test('session-resilience — SessionLeaseManager coordonne la passation Render (handover) et stoppe l\'ancien conteneur', async () => {
+    const { SessionLeaseManager } = require('../src/session-resilience');
+
+    // Simuler une table whatsapp_session_leases en mémoire
+    let leaseRow = {
+        session_id: 'edu_ia_benin_whatsapp',
+        owner_id: 'old-container-A',
+        age_ms: 4000,
+        released_at: null
+    };
+
+    const fakePool = {
+        query: async (sql, params) => {
+            if (sql.includes('CREATE TABLE')) return { rows: [] };
+            if (sql.includes('SELECT owner_id')) {
+                return { rows: leaseRow ? [leaseRow] : [] };
+            }
+            if (sql.includes('INSERT INTO whatsapp_session_leases')) {
+                leaseRow = {
+                    session_id: params[0],
+                    owner_id: params[1],
+                    age_ms: 0,
+                    released_at: null
+                };
+                return { rows: [leaseRow] };
+            }
+            if (sql.includes('SET heartbeat_at = NOW()')) {
+                if (leaseRow && leaseRow.session_id === params[0] && leaseRow.owner_id === params[1]) {
+                    return { rows: [{ owner_id: leaseRow.owner_id }] };
+                }
+                return { rows: [] };
+            }
+            if (sql.includes('SET released_at = NOW()')) {
+                if (leaseRow && leaseRow.owner_id === params[1]) {
+                    leaseRow.released_at = new Date();
+                }
+                return { rows: [] };
+            }
+            return { rows: [] };
+        }
+    };
+
+    const dbContext = { active: true, pool: fakePool };
+    const sleeps = [];
+    let oldSteppedDown = false;
+
+    const oldLease = new SessionLeaseManager({
+        sessionId: 'edu_ia_benin_whatsapp',
+        instanceId: 'old-container-A',
+        dbContext,
+        heartbeatIntervalMs: 60000,
+        onLeaseLost: async () => { oldSteppedDown = true; }
+    });
+
+    const newLease = new SessionLeaseManager({
+        sessionId: 'edu_ia_benin_whatsapp',
+        instanceId: 'new-container-B',
+        dbContext,
+        handoverWaitMs: 6000,
+        heartbeatIntervalMs: 60000,
+        sleepFn: async (ms) => { sleeps.push(ms); }
+    });
+
+    // 1. Le nouveau conteneur B démarre pendant un redéploiement Render : il détecte A, prend le bail et attend 6s
+    const claim = await newLease.claimOwnership();
+    assert.equal(claim.claimed, true);
+    assert.equal(claim.waitedForHandover, true);
+    assert.equal(claim.previousOwner, 'old-container-A');
+    assert.deepEqual(sleeps, [6000]);
+    assert.equal(newLease.ownsLease, true);
+
+    // 2. L'ancien conteneur A vérifie son bail : il perd la propriété et déclenche onLeaseLost (zéro écrasement creds !)
+    const oldStillOwner = await oldLease.verifyOwnership();
+    assert.equal(oldStillOwner, false);
+    assert.equal(oldLease.ownsLease, false);
+    assert.equal(oldSteppedDown, true);
+
+    // 3. Le nouveau conteneur B reste propriétaire actif
+    assert.equal(await newLease.verifyOwnership(), true);
+
+    await newLease.release();
+    await oldLease.release();
+});

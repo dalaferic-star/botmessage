@@ -9,89 +9,115 @@ const {
 } = require('@whiskeysockets/baileys');
 
 /**
- * Initialise un pool PostgreSQL partagé (sessions, opt-outs, outbox) avec tolérance aux pannes.
+ * Initialise un pool PostgreSQL partagé (sessions, baux, opt-outs, outbox) avec tolérance
+ * aux réveils à froid NeonDB (jusqu'à 4 tentatives avec backoff avant fallback local).
  */
-async function initDatabase(pgConfig) {
+async function initDatabase(pgConfig, { maxAttempts = 4, baseDelayMs = 2000, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
     if (!pgConfig) {
         return { pool: null, active: false, status: 'Stockage local exclusif (aucune base PostgreSQL configurée)' };
     }
 
-    const pool = new Pool(pgConfig);
-    pool.on('error', (err) => {
-        console.warn('⚠️ Erreur pool PostgreSQL (non bloquante) :', err.message);
-    });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const pool = new Pool(pgConfig);
+        pool.on('error', (err) => {
+            console.warn('⚠️ Erreur pool PostgreSQL (non bloquante) :', err.message);
+        });
 
-    try {
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS whatsapp_sessions (
-                session_id VARCHAR(100) NOT NULL,
-                key_id VARCHAR(255) NOT NULL,
-                data TEXT NOT NULL,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (session_id, key_id)
-            );
-        `);
-
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS whatsapp_optouts (
-                session_id VARCHAR(100) NOT NULL,
-                phone VARCHAR(32) NOT NULL,
-                reason VARCHAR(120) DEFAULT 'user_stop',
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (session_id, phone)
-            );
-        `);
-
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS whatsapp_outbox (
-                id VARCHAR(64) PRIMARY KEY,
-                session_id VARCHAR(100) NOT NULL,
-                provider_ref VARCHAR(160),
-                phone VARCHAR(32) NOT NULL,
-                legacy_fallback VARCHAR(32),
-                payload_json TEXT NOT NULL,
-                status VARCHAR(24) NOT NULL DEFAULT 'pending',
-                attempts INT NOT NULL DEFAULT 0,
-                last_error TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-        `);
-
-        await pool.query(`
-            CREATE INDEX IF NOT EXISTS idx_whatsapp_outbox_status
-            ON whatsapp_outbox (session_id, status, created_at);
-        `);
-
-        await pool.query(`
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_outbox_provider_ref
-            ON whatsapp_outbox (session_id, provider_ref)
-            WHERE provider_ref IS NOT NULL;
-        `);
-
-        return {
-            pool,
-            active: true,
-            status: 'PostgreSQL / NeonDB (avec miroir local synchronisé)'
-        };
-    } catch (err) {
-        console.error('⚠️ Base PostgreSQL indisponible ou quota dépassé :', err.message);
         try {
-            await pool.end();
-        } catch (e) { }
-        return {
-            pool: null,
-            active: false,
-            status: 'Stockage local (PostgreSQL indisponible ou quota dépassé)'
-        };
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+                    session_id VARCHAR(100) NOT NULL,
+                    key_id VARCHAR(255) NOT NULL,
+                    data TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (session_id, key_id)
+                );
+            `);
+
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS whatsapp_session_leases (
+                    session_id VARCHAR(100) PRIMARY KEY,
+                    owner_id VARCHAR(120) NOT NULL,
+                    heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    released_at TIMESTAMPTZ
+                );
+            `);
+
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS whatsapp_optouts (
+                    session_id VARCHAR(100) NOT NULL,
+                    phone VARCHAR(32) NOT NULL,
+                    reason VARCHAR(120) DEFAULT 'user_stop',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (session_id, phone)
+                );
+            `);
+
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS whatsapp_outbox (
+                    id VARCHAR(64) PRIMARY KEY,
+                    session_id VARCHAR(100) NOT NULL,
+                    provider_ref VARCHAR(160),
+                    phone VARCHAR(32) NOT NULL,
+                    legacy_fallback VARCHAR(32),
+                    payload_json TEXT NOT NULL,
+                    status VARCHAR(24) NOT NULL DEFAULT 'pending',
+                    attempts INT NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            `);
+
+            await pool.query(`
+                CREATE INDEX IF NOT EXISTS idx_whatsapp_outbox_status
+                ON whatsapp_outbox (session_id, status, created_at);
+            `);
+
+            await pool.query(`
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_outbox_provider_ref
+                ON whatsapp_outbox (session_id, provider_ref)
+                WHERE provider_ref IS NOT NULL;
+            `);
+
+            return {
+                pool,
+                active: true,
+                status: 'PostgreSQL / NeonDB (avec miroir local synchronisé)'
+            };
+        } catch (err) {
+            lastErr = err;
+            const isQuota = Boolean(err?.message && /quota|compute time|limit exceeded/i.test(err.message));
+            console.warn(
+                `⚠️ Connexion PostgreSQL tentative ${attempt}/${maxAttempts} échouée : ${err.message}`
+            );
+            try {
+                await pool.end();
+            } catch (e) { }
+
+            if (isQuota || attempt >= maxAttempts) {
+                break;
+            }
+            await sleepFn(baseDelayMs * attempt);
+        }
     }
+
+    console.error('⚠️ Base PostgreSQL indisponible après plusieurs tentatives :', lastErr?.message);
+    return {
+        pool: null,
+        active: false,
+        status: 'Stockage local (PostgreSQL indisponible ou quota dépassé)'
+    };
 }
 
 /**
  * Adaptateur d'authentification hybride corrigé :
- * synchronise à la fois `creds` ET toutes les clés Signal (`keys`) vers le miroir local ET PostgreSQL.
+ * synchronise à la fois `creds` ET toutes les clés Signal (`keys`) vers le miroir local ET PostgreSQL,
+ * avec garde-fou d'écriture (`canWriteDb`) pour empêcher un ancien conteneur Render d'écraser les clés
+ * du nouveau conteneur lors d'un redéploiement.
  */
-async function useHybridAuthState({ sessionId, authDir, dbContext }) {
+async function useHybridAuthState({ sessionId, authDir, dbContext, canWriteDb = () => true }) {
     if (!fs.existsSync(authDir)) {
         fs.mkdirSync(authDir, { recursive: true });
     }
@@ -169,7 +195,7 @@ async function useHybridAuthState({ sessionId, authDir, dbContext }) {
 
     const writeDbKey = async (keyId, data) => {
         cache.set(keyId, data);
-        if (!dbActive || !pool) return;
+        if (!dbActive || !pool || !canWriteDb()) return;
 
         const promise = (async () => {
             try {
@@ -197,7 +223,7 @@ async function useHybridAuthState({ sessionId, authDir, dbContext }) {
 
     const deleteDbKey = async (keyId) => {
         cache.delete(keyId);
-        if (!dbActive || !pool) return;
+        if (!dbActive || !pool || !canWriteDb()) return;
 
         const promise = (async () => {
             try {
@@ -331,7 +357,7 @@ async function useHybridAuthState({ sessionId, authDir, dbContext }) {
         },
         clearState: async () => {
             cache.clear();
-            if (dbActive && pool) {
+            if (dbActive && pool && canWriteDb()) {
                 try {
                     await pool.query('DELETE FROM whatsapp_sessions WHERE session_id = $1', [sessionId]);
                 } catch (e) { }
