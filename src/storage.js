@@ -448,32 +448,57 @@ class OptOutStore {
     }
 }
 
+const { isMetaRestrictionError } = require('./human-behavior');
+
 /**
  * File d'envoi asynchrone avec persistance PostgreSQL (fallback mémoire), idempotence (provider_ref)
- * et tentatives bornées avec backoff exponentiel.
+ * et tentatives bornées avec backoff exponentiel + persistance anti-ban entre redémarrages.
  */
 class OutboxQueue {
-    constructor({ sessionId, dbContext, sendIntervalMs = 1500, maxRetries = 3, sender, onJobStatus, pacingController = null }) {
+    constructor({ sessionId, dbContext, sendIntervalMs = 6000, maxRetries = 2, sender, onJobStatus, pacingController = null, sendGate = null }) {
         this.sessionId = sessionId;
         this.dbContext = dbContext;
-        this.sendIntervalMs = sendIntervalMs;
+        this.sendIntervalMs = Math.max(5000, Number(sendIntervalMs) || 6000);
         this.maxRetries = maxRetries;
         this.sender = sender;
         this.onJobStatus = onJobStatus;
         this.pacingController = pacingController;
+        this.sendGate = sendGate;
 
         this.jobs = [];
         this.providerRefIndex = new Map();
         this.waiters = new Map();
         this.processing = false;
         this.paused = false;
+        this.manuallyPaused = false;
         this.resumeTimer = null;
     }
 
     async init() {
         if (!this.dbContext?.active || !this.dbContext?.pool) return;
         try {
-            // Reprendre les jobs laissés en pending ou processing suite à un redémarrage
+            // 1. Hydrater les compteurs anti-ban (24h glissantes) depuis PostgreSQL
+            //    pour que les quotas et pauses survivent intégralement aux redémarrages Render.
+            if (this.pacingController && typeof this.pacingController.hydrateRecentSends === 'function') {
+                const recentRes = await this.dbContext.pool.query(
+                    `SELECT provider_ref, phone, updated_at
+                     FROM whatsapp_outbox
+                     WHERE session_id = $1
+                       AND status = 'sent'
+                       AND updated_at > NOW() - INTERVAL '24 hours'
+                     ORDER BY updated_at ASC`,
+                    [this.sessionId]
+                );
+                const hyd = this.pacingController.hydrateRecentSends(recentRes.rows || []);
+                if (hyd.hydrated > 0) {
+                    if (this.sendGate && typeof this.sendGate.seedLastSent === 'function' && hyd.lastSentAt > 0) {
+                        this.sendGate.seedLastSent(hyd.lastSentAt, hyd.lastPhone ? `${hyd.lastPhone}@s.whatsapp.net` : null);
+                    }
+                    console.log(`🛡️ [Anti-Ban] ${hyd.hydrated} envoi(s) récent(s) (24h) rechargé(s) depuis PostgreSQL — quotas et pauses préservés.`);
+                }
+            }
+
+            // 2. Reprendre les jobs laissés en pending ou processing suite à un redémarrage
             await this.dbContext.pool.query(
                 `UPDATE whatsapp_outbox
                  SET status = 'pending', updated_at = NOW()
@@ -677,6 +702,22 @@ class OutboxQueue {
                         break;
                     }
 
+                    // Coupe-circuit anti-ban Meta : si erreur 429/403/rate-limit/restriction, NE PAS retenter en boucle !
+                    if (isMetaRestrictionError(err)) {
+                        job.attempts = Math.max(0, job.attempts - 1);
+                        job.status = 'pending';
+                        this.jobs.unshift(job);
+                        await this._updateDbStatus(job, 'pending', `ANTI_BAN_COOLDOWN: ${errMsg}`);
+                        if (this.pacingController && typeof this.pacingController.triggerEmergencyCooldown === 'function') {
+                            this.pacingController.triggerEmergencyCooldown(60 * 60 * 1000, `meta_error: ${errMsg.slice(0, 80)}`);
+                        }
+                        console.error(`🚨 [Anti-Ban] Erreur de restriction/débit Meta détectée (${errMsg}) — pause d'urgence 60 min activée pour protéger le numéro !`);
+                        if (this.onJobStatus) {
+                            await this.onJobStatus({ job, status: 'paused_anti_ban', error: errMsg });
+                        }
+                        break;
+                    }
+
                     if (job.attempts < this.maxRetries) {
                         job.status = 'pending';
                         await this._updateDbStatus(job, 'pending', errMsg);
@@ -719,13 +760,50 @@ class OutboxQueue {
         }
     }
 
-    pause() {
+    pause(manual = false) {
         this.paused = true;
+        if (manual) this.manuallyPaused = true;
+        if (this.resumeTimer) {
+            clearTimeout(this.resumeTimer);
+            this.resumeTimer = null;
+        }
     }
 
-    resume() {
+    resume(forceManualClear = false) {
+        if (forceManualClear) {
+            this.manuallyPaused = false;
+            if (this.pacingController && typeof this.pacingController.clearEmergencyCooldown === 'function') {
+                this.pacingController.clearEmergencyCooldown();
+            }
+        }
+        if (this.manuallyPaused) return;
         this.paused = false;
         this.trigger();
+    }
+
+    async clearPending(reason = 'admin_emergency_clear') {
+        const clearedCount = this.jobs.length;
+        const clearedJobs = this.jobs.splice(0, this.jobs.length);
+        for (const job of clearedJobs) {
+            job.status = 'cancelled';
+            const waiter = this.waiters.get(job.id);
+            if (waiter) {
+                this.waiters.delete(job.id);
+                waiter.reject(new Error(`Annulé (${reason})`));
+            }
+            await this._updateDbStatus(job, 'failed', reason);
+        }
+        if (this.dbContext?.active && this.dbContext?.pool) {
+            try {
+                await this.dbContext.pool.query(
+                    `UPDATE whatsapp_outbox
+                     SET status = 'failed', last_error = $2, updated_at = NOW()
+                     WHERE session_id = $1 AND status IN ('pending', 'processing')`,
+                    [this.sessionId, reason]
+                );
+            } catch (e) { }
+        }
+        return { clearedCount };
     }
 
     get length() {

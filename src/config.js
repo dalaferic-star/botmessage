@@ -72,29 +72,35 @@ function loadConfig() {
         // Quality of service & rate limits
         apiRateLimitPerMin: parsePositiveInt(process.env.API_RATE_LIMIT_PER_MIN, 60),
         userRateLimitPerMin: parsePositiveInt(process.env.USER_RATE_LIMIT_PER_MIN, 10),
-        sendIntervalMs: parsePositiveInt(process.env.SEND_INTERVAL_MS, 1500),
-        maxQueueRetries: parsePositiveInt(process.env.MAX_QUEUE_RETRIES, 3),
+        // Plancher de secours >= 5s même si le contrôleur humain était désactivé
+        sendIntervalMs: Math.max(5000, parsePositiveInt(process.env.SEND_INTERVAL_MS, 6000)),
+        maxQueueRetries: parsePositiveInt(process.env.MAX_QUEUE_RETRIES, 2),
         dedupeTtlMs: parsePositiveInt(process.env.DEDUPE_TTL_MS, 10 * 60 * 1000), // 10 min
-        // Comportement humain & protection anti-ban WhatsApp
+        // Comportement humain & protection anti-ban WhatsApp (profil ultra-prudent anti-restriction Meta)
         humanBehaviorEnabled: process.env.HUMAN_BEHAVIOR_ENABLED !== 'false',
-        humanReadDelayMinMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MIN_MS, 800),
-        humanReadDelayMaxMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MAX_MS, 2200),
-        humanThinkingMinMs: parsePositiveInt(process.env.HUMAN_THINKING_MIN_MS, 1000),
-        humanThinkingMaxMs: parsePositiveInt(process.env.HUMAN_THINKING_MAX_MS, 2800),
-        humanTypingMinMs: parsePositiveInt(process.env.HUMAN_TYPING_MIN_MS, 1800),
-        humanTypingMaxMs: parsePositiveInt(process.env.HUMAN_TYPING_MAX_MS, 9500),
-        humanMinDelayMs: parsePositiveInt(process.env.HUMAN_MIN_DELAY_MS, 5000),
-        humanMaxDelayMs: parsePositiveInt(process.env.HUMAN_MAX_DELAY_MS, 14000),
-        humanMinRecipientGapMs: parsePositiveInt(process.env.HUMAN_MIN_RECIPIENT_GAP_MS, 5000),
-        perMinuteOutboundLimit: parsePositiveInt(process.env.PER_MINUTE_OUTBOUND_LIMIT, 5),
-        humanBatchRestEvery: parsePositiveInt(process.env.HUMAN_BATCH_REST_EVERY, 5),
-        humanBatchRestMinMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MIN_MS, 300000), // 5 min
-        humanBatchRestMaxMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MAX_MS, 330000), // 5 min à 5 min 30
-        hourlyOutboundLimit: parsePositiveInt(process.env.HOURLY_OUTBOUND_LIMIT, 50),
-        dailyOutboundLimit: parsePositiveInt(process.env.DAILY_OUTBOUND_LIMIT, 120),
+        humanReadDelayMinMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MIN_MS, 1000),
+        humanReadDelayMaxMs: parsePositiveInt(process.env.HUMAN_READ_DELAY_MAX_MS, 2800),
+        humanThinkingMinMs: parsePositiveInt(process.env.HUMAN_THINKING_MIN_MS, 1500),
+        humanThinkingMaxMs: parsePositiveInt(process.env.HUMAN_THINKING_MAX_MS, 3800),
+        humanTypingMinMs: parsePositiveInt(process.env.HUMAN_TYPING_MIN_MS, 2500),
+        humanTypingMaxMs: parsePositiveInt(process.env.HUMAN_TYPING_MAX_MS, 11000),
+        // Espacement aléatoire strict entre destinataires : 15s à 35s en diffusion groupée
+        humanMinDelayMs: Math.max(5000, parsePositiveInt(process.env.HUMAN_MIN_DELAY_MS, 15000)),
+        humanMaxDelayMs: Math.max(10000, parsePositiveInt(process.env.HUMAN_MAX_DELAY_MS, 35000)),
+        // Plancher absolu du verrou global : au moins 8s (+ jitter) entre deux destinataires différents
+        humanMinRecipientGapMs: Math.max(5000, parsePositiveInt(process.env.HUMAN_MIN_RECIPIENT_GAP_MS, 8000)),
+        // Maximum 2 messages groupés par minute glissante (zéro rafale)
+        perMinuteOutboundLimit: parsePositiveInt(process.env.PER_MINUTE_OUTBOUND_LIMIT, 2),
+        // Vagues courtes de 3 destinataires suivies d'une pause longue de 8 à 12 minutes
+        humanBatchRestEvery: parsePositiveInt(process.env.HUMAN_BATCH_REST_EVERY, 3),
+        humanBatchRestMinMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MIN_MS, 480000), // 8 min
+        humanBatchRestMaxMs: parsePositiveInt(process.env.HUMAN_BATCH_REST_MAX_MS, 720000), // 12 min
+        // Quotas horaire et journalier stricts (zone de sécurité / récupération post-restriction Meta)
+        hourlyOutboundLimit: parsePositiveInt(process.env.HOURLY_OUTBOUND_LIMIT, 12),
+        dailyOutboundLimit: parsePositiveInt(process.env.DAILY_OUTBOUND_LIMIT, 35),
         quietHoursEnabled: process.env.QUIET_HOURS_ENABLED !== 'false',
-        activeHourStart: parsePositiveInt(process.env.ACTIVE_HOUR_START, 7),
-        activeHourEnd: parsePositiveInt(process.env.ACTIVE_HOUR_END, 22),
+        activeHourStart: parsePositiveInt(process.env.ACTIVE_HOUR_START, 8),
+        activeHourEnd: parsePositiveInt(process.env.ACTIVE_HOUR_END, 20),
         timezoneUtcOffset: parsePositiveInt(process.env.TIMEZONE_UTC_OFFSET, 1), // Bénin WAT = UTC+1
         // Keep-alive & résilience session (Render / NeonDB)
         renderExternalUrl: (process.env.RENDER_EXTERNAL_URL || '').trim(),

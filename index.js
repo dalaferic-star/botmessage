@@ -47,8 +47,8 @@ const config = loadConfig();
 const globalSendGate = new GlobalHumanSendGate({
     enabled: config.humanBehaviorEnabled,
     minDifferentRecipientGapMs: config.humanMinRecipientGapMs,
-    minSameRecipientGapMs: 1200,
-    jitterMaxMs: 1500
+    minSameRecipientGapMs: 2000,
+    jitterMaxMs: 3000
 });
 const humanPacing = new HumanPacingController({
     enabled: config.humanBehaviorEnabled,
@@ -223,16 +223,20 @@ async function deliverOutboxJob(job) {
         throw err;
     }
 
-    const targetJid = await resolveTargetJid(job.phone, job.legacyFallback);
+    const placeholderJid = toWhatsAppJid(job.phone);
+    let resolvedJid = null;
     const messageIds = [];
     const fastMode = isInteractiveJob(job);
 
     for (const item of job.items) {
         const content = toBaileysMessageContent(item);
-        // Verrou global sérialisé : jamais deux messages à la même seconde, minimum 5s entre deux
-        // destinataires différents, et simulation « en train d'écrire… » systématique avant envoi.
-        const sent = await globalSendGate.runExclusive(targetJid, async () => {
-            await simulateHumanTyping(sock, targetJid, item, {
+        // Verrou global sérialisé : inclut la résolution JID (évite les rafales onWhatsApp),
+        // garantit zéro envoi à la même seconde et >= 8s (+ jitter) entre deux destinataires différents.
+        const sent = await globalSendGate.runExclusive(resolvedJid || placeholderJid, async () => {
+            if (!resolvedJid) {
+                resolvedJid = await resolveTargetJid(job.phone, job.legacyFallback);
+            }
+            await simulateHumanTyping(sock, resolvedJid, item, {
                 enabled: config.humanBehaviorEnabled,
                 fastMode,
                 thinkingMinMs: config.humanThinkingMinMs,
@@ -240,8 +244,8 @@ async function deliverOutboxJob(job) {
                 minTypingMs: config.humanTypingMinMs,
                 maxTypingMs: config.humanTypingMaxMs
             });
-            console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${targetJid}`);
-            return sock.sendMessage(targetJid, content);
+            console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${resolvedJid}`);
+            return sock.sendMessage(resolvedJid, content);
         });
         if (sent?.key?.id) {
             messageIds.push(sent.key.id);
@@ -249,7 +253,7 @@ async function deliverOutboxJob(job) {
     }
 
     return {
-        jid: targetJid,
+        jid: resolvedJid || placeholderJid,
         phone: job.phone,
         messageIds
     };
@@ -762,6 +766,8 @@ app.get('/health', (req, res) => {
             heapTotal: `${Math.round(mem.heapTotal / 1024 / 1024)} MB`
         },
         queueLength: outboxQueue ? outboxQueue.length : 0,
+        outboxPaused: Boolean(outboxQueue?.paused),
+        outboxManuallyPaused: Boolean(outboxQueue?.manuallyPaused),
         optOutCount: optOutStore ? optOutStore.size : 0,
         capabilities: {
             multimodal: ['text', 'voice_note', 'audio', 'image', 'document', 'interactive'],
@@ -1032,6 +1038,46 @@ app.post('/api/opt-in', apiRateLimitMiddleware, checkApiSecret, async (req, res)
     return res.json({ success: true, phone: formatted.full, optedOut: false });
 });
 
+// Contrôles d'urgence anti-ban (pause / reprise / purge immédiate de la file d'attente)
+app.post('/api/outbox/pause', apiRateLimitMiddleware, checkApiSecret, (req, res) => {
+    if (outboxQueue) outboxQueue.pause(true);
+    const reason = String(req.body?.reason || 'manual_admin_pause').slice(0, 120);
+    humanPacing.triggerEmergencyCooldown(24 * 60 * 60 * 1000, reason);
+    console.warn(`🛑 [Anti-Ban] File sortante mise en PAUSE D'URGENCE (${reason}).`);
+    return res.json({
+        success: true,
+        paused: true,
+        queueLength: outboxQueue ? outboxQueue.length : 0,
+        reason
+    });
+});
+
+app.post('/api/outbox/resume', apiRateLimitMiddleware, checkApiSecret, (req, res) => {
+    humanPacing.clearEmergencyCooldown();
+    if (outboxQueue && botReady) {
+        outboxQueue.resume(true);
+    } else if (outboxQueue) {
+        outboxQueue.manuallyPaused = false;
+    }
+    console.log('▶️ [Anti-Ban] Pause manuelle levée — reprise prudente de la file sortante.');
+    return res.json({
+        success: true,
+        paused: Boolean(outboxQueue?.paused),
+        queueLength: outboxQueue ? outboxQueue.length : 0
+    });
+});
+
+app.post('/api/outbox/clear', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
+    const reason = String(req.body?.reason || 'admin_emergency_clear').slice(0, 120);
+    const result = outboxQueue ? await outboxQueue.clearPending(reason) : { clearedCount: 0 };
+    console.warn(`🧹 [Anti-Ban] ${result.clearedCount} message(s) en attente annulé(s) (${reason}).`);
+    return res.json({
+        success: true,
+        clearedCount: result.clearedCount,
+        queueLength: outboxQueue ? outboxQueue.length : 0
+    });
+});
+
 // Gestionnaire d'erreurs Express (dont erreurs CORS)
 app.use((err, req, res, next) => {
     if (err?.message?.startsWith('Origine CORS non autorisée')) {
@@ -1068,6 +1114,7 @@ async function bootstrap() {
         sendIntervalMs: config.sendIntervalMs,
         maxRetries: config.maxQueueRetries,
         pacingController: humanPacing,
+        sendGate: globalSendGate,
         sender: deliverOutboxJob,
         onJobStatus: async ({ job, status, result, error }) => {
             if (!job.providerRef) return;

@@ -367,11 +367,11 @@ test('human-behavior — HumanPacingController (max 5/min, vague de 5 personnes 
         }
     }
 
-    // 6e destinataire immédiatement bloqué pendant la pause de 5 minutes
+    // 6e destinataire immédiatement bloqué pendant la pause entre vagues
     const after5Ts = dayBenin + 40000;
     const sixthBlocked = pacing.checkBeforeSend({ providerRef: 'camp:wave2:u6', isSync: false }, after5Ts);
     assert.equal(sixthBlocked.allowed, false);
-    assert.match(sixthBlocked.reason, /batch_cooldown_5min/);
+    assert.match(sixthBlocked.reason, /batch_cooldown/);
     assert.ok(sixthBlocked.waitMs >= 290000);
 
     // Pendant la pause de 5 minutes d'une campagne, une réponse interactive reste autorisée
@@ -563,4 +563,68 @@ test('session-resilience — SessionLeaseManager coordonne la passation Render (
 
     await newLease.release();
     await oldLease.release();
+});
+
+test('human-behavior — hydratation PostgreSQL post-redémarrage & coupe-circuit restriction Meta (429/403)', async () => {
+    const {
+        HumanPacingController,
+        GlobalHumanSendGate,
+        isMetaRestrictionError
+    } = require('../src/human-behavior');
+
+    assert.equal(isMetaRestrictionError({ output: { statusCode: 429 } }), true);
+    assert.equal(isMetaRestrictionError(new Error('WhatsApp rate-overlimit detected')), true);
+    assert.equal(isMetaRestrictionError(new Error('Account temporarily restricted')), true);
+    assert.equal(isMetaRestrictionError(new Error('Connection timeout')), false);
+
+    // 10h30 heure du Bénin (09h30 UTC)
+    const now = Date.UTC(2026, 11, 4, 9, 30, 0);
+    const pacing = new HumanPacingController({
+        enabled: true,
+        batchRestEvery: 3,
+        batchRestMinMs: 480000, // 8 min
+        batchRestMaxMs: 720000,
+        hourlyLimit: 12,
+        dailyLimit: 35,
+        nowFn: () => now
+    });
+
+    // Simuler 3 envois groupés juste avant un redémarrage Render (il y a 90s, 60s, 30s)
+    const hyd = pacing.hydrateRecentSends(
+        [
+            { provider_ref: 'camp:c1:u1', phone: '2290197000001', updated_at: new Date(now - 90_000).toISOString() },
+            { provider_ref: 'camp:c1:u2', phone: '2290197000002', updated_at: new Date(now - 60_000).toISOString() },
+            { provider_ref: 'camp:c1:u3', phone: '2290197000003', updated_at: new Date(now - 30_000).toISOString() }
+        ],
+        now
+    );
+    assert.equal(hyd.hydrated, 3);
+    // Après redémarrage, la pause de 8 min reste active et bloque immédiatement le 4e envoi
+    const blockedAfterRestart = pacing.checkBeforeSend({ providerRef: 'camp:c1:u4', isSync: false }, now);
+    assert.equal(blockedAfterRestart.allowed, false);
+    assert.match(blockedAfterRestart.reason, /batch_cooldown/);
+
+    // Coupe-circuit d'urgence sur erreur Meta -> bloque les envois groupés pendant 60 min
+    pacing.triggerEmergencyCooldown(60 * 60 * 1000, 'meta_429', now);
+    const blockedEmergency = pacing.checkBeforeSend({ providerRef: 'camp:c1:u5', isSync: false }, now + 500_000);
+    assert.equal(blockedEmergency.allowed, false);
+    assert.match(blockedEmergency.reason, /emergency_cooldown/);
+
+    // GlobalHumanSendGate hydraté via seedLastSent garantit >= 8s dès le 1er envoi après redémarrage
+    let fakeNow = now;
+    const sleeps = [];
+    const gate = new GlobalHumanSendGate({
+        enabled: true,
+        minDifferentRecipientGapMs: 8000,
+        jitterMaxMs: 0,
+        nowFn: () => fakeNow,
+        sleepFn: async (ms) => {
+            sleeps.push(ms);
+            fakeNow += ms;
+        }
+    });
+    gate.seedLastSent(now - 2000, '2290197000003@s.whatsapp.net');
+    await gate.runExclusive('2290197000004@s.whatsapp.net', async () => 'ok');
+    assert.equal(sleeps.length, 1);
+    assert.ok(sleeps[0] >= 6000, `attendu >= 6000ms, reçu ${sleeps[0]}ms`);
 });
