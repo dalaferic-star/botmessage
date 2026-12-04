@@ -127,6 +127,16 @@ class BoundedCache {
     }
 }
 const msgRetryCounterCache = new BoundedCache(200);
+// Cache borné des messages sortants pour répondre aux requêtes de ré-encryption Signal
+// (corrige l'affichage « En attente de ce message » sur le téléphone principal WhatsApp).
+const sentMessageStore = new BoundedCache(500);
+
+function rememberSentMessage(sent) {
+    const id = sent?.key?.id;
+    if (id && sent?.message) {
+        sentMessageStore.set(id, sent.message);
+    }
+}
 
 // ── État global ────────────────────────────────────────────────────────────
 const instanceId = createInstanceId();
@@ -247,6 +257,7 @@ async function deliverOutboxJob(job) {
             console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${resolvedJid}`);
             return sock.sendMessage(resolvedJid, content);
         });
+        rememberSentMessage(sent);
         if (sent?.key?.id) {
             messageIds.push(sent.key.id);
         }
@@ -267,13 +278,14 @@ const HELP_COMMANDS = new Set(['aide', 'help', '?']);
 async function sendDirectSystemReply(jid, text) {
     if (!sock || !botReady) return;
     try {
-        await globalSendGate.runExclusive(jid, async () => {
+        const sent = await globalSendGate.runExclusive(jid, async () => {
             await simulateHumanTyping(sock, jid, text, {
                 enabled: config.humanBehaviorEnabled,
                 fastMode: true
             });
             return sock.sendMessage(jid, { text });
         });
+        rememberSentMessage(sent);
     } catch (err) {
         console.warn(`⚠️ Réponse système non envoyée à ${jid} :`, err.message);
     }
@@ -431,7 +443,7 @@ async function connectToWhatsApp() {
             syncFullHistory: false,
             shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
             msgRetryCounterCache,
-            getMessage: async () => undefined
+            getMessage: async (key) => (key?.id ? sentMessageStore.get(key.id) : undefined)
         });
 
         sock.ev.on('connection.update', async (update) => {
