@@ -561,8 +561,54 @@ test('session-resilience — SessionLeaseManager coordonne la passation Render (
     // 3. Le nouveau conteneur B reste propriétaire actif
     assert.equal(await newLease.verifyOwnership(), true);
 
+    // 4. Si aucune autre instance active n'existe en BD (ex. échec transitoire au démarrage),
+    // verifyOwnership ré-acquiert le bail au lieu de couper le bot
+    leaseRow = null;
+    let falseStepDown = false;
+    const orphanLease = new SessionLeaseManager({
+        sessionId: 'edu_ia_benin_whatsapp',
+        instanceId: 'container-C',
+        dbContext,
+        heartbeatIntervalMs: 60000,
+        onLeaseLost: async () => { falseStepDown = true; }
+    });
+    assert.equal(await orphanLease.verifyOwnership(), true);
+    assert.equal(orphanLease.ownsLease, true);
+    assert.equal(falseStepDown, false);
+    assert.equal(leaseRow.owner_id, 'container-C');
+
     await newLease.release();
     await oldLease.release();
+    await orphanLease.release();
+});
+
+test('session-resilience — isWebSocketClosed détecte Baileys WebSocketClient fermé', () => {
+    const { isWebSocketClosed } = require('../src/session-resilience');
+    assert.equal(isWebSocketClosed(null), false);
+    assert.equal(isWebSocketClosed({ ws: { isClosed: false, isClosing: false, socket: { readyState: 1 } } }), false);
+    assert.equal(isWebSocketClosed({ ws: { isClosed: true, isClosing: false } }), true);
+    assert.equal(isWebSocketClosed({ ws: { isClosed: false, isClosing: true } }), true);
+    assert.equal(isWebSocketClosed({ ws: { socket: { readyState: 3 } } }), true);
+});
+
+test('session-resilience — resolveWhatsAppVersion privilégie wa.web live quand GitHub renvoie 404/obsolète', async () => {
+    const { resolveWhatsAppVersion } = require('../src/session-resilience');
+
+    // Cas 1 : fetchLatestWaWebVersion réussit -> utilisé en priorité même si fetchBaileysVersion échoue
+    const live = await resolveWhatsAppVersion({
+        fetchWaWebVersion: async () => ({ version: [2, 3000, 1057597896], isLatest: true }),
+        fetchBaileysVersion: async () => ({ version: [2, 3000, 1023223821], isLatest: false })
+    });
+    assert.deepEqual(live.version, [2, 3000, 1057597896]);
+    assert.equal(live.source, 'wa_web_live');
+
+    // Cas 2 : erreur réseau transitoire -> réutilise la version en cache au lieu d'une vieille version 405
+    const cached = await resolveWhatsAppVersion({
+        fetchWaWebVersion: async () => { throw new Error('network error'); },
+        fetchBaileysVersion: async () => ({ version: [2, 3000, 1023223821], isLatest: false })
+    });
+    assert.deepEqual(cached.version, [2, 3000, 1057597896]);
+    assert.equal(cached.source, 'memory_cache');
 });
 
 test('human-behavior — hydratation PostgreSQL post-redémarrage & coupe-circuit restriction Meta (429/403)', async () => {

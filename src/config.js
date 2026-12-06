@@ -103,10 +103,11 @@ function loadConfig() {
         activeHourEnd: parsePositiveInt(process.env.ACTIVE_HOUR_END, 20),
         timezoneUtcOffset: parsePositiveInt(process.env.TIMEZONE_UTC_OFFSET, 1), // Bénin WAT = UTC+1
         // Keep-alive & résilience session (Render / NeonDB)
+        // Désactivé par défaut (opt-in explicite) pour ne pas consommer le quota Render via self-ping interne
         renderExternalUrl: (process.env.RENDER_EXTERNAL_URL || '').trim(),
-        keepAliveEnabled: process.env.ENABLE_KEEP_ALIVE !== 'false',
+        keepAliveEnabled: process.env.ENABLE_KEEP_ALIVE === 'true',
         deployHandoverWaitMs: parsePositiveInt(process.env.DEPLOY_HANDOVER_WAIT_MS, 6000),
-        leaseHeartbeatMs: parsePositiveInt(process.env.LEASE_HEARTBEAT_MS, 8000),
+        leaseHeartbeatMs: parsePositiveInt(process.env.LEASE_HEARTBEAT_MS, 25000),
         watchdogIntervalMs: parsePositiveInt(process.env.WATCHDOG_INTERVAL_MS, 45000),
         // Database
         pgConfig: getPgConfig()

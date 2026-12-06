@@ -103,8 +103,8 @@ class SessionLeaseManager {
         instanceId = createInstanceId(),
         dbContext,
         handoverWaitMs = 6000,
-        heartbeatIntervalMs = 8000,
-        staleLeaseMs = 35000,
+        heartbeatIntervalMs = 25000,
+        staleLeaseMs = 90000,
         onLeaseLost = null,
         sleepFn = (ms) => new Promise((r) => setTimeout(r, ms))
     }) {
@@ -201,6 +201,8 @@ class SessionLeaseManager {
 
     /**
      * Vérifie en base si cette instance est toujours propriétaire (et rafraîchit son heartbeat).
+     * Ne cède le bail QUE si une autre instance active et non expirée le détient réellement
+     * (évite tout faux step-down si `claimOwnership` initial avait échoué sur un réveil NeonDB lent).
      */
     async verifyOwnership() {
         if (!this._hasDb()) return this.ownsLease;
@@ -215,14 +217,49 @@ class SessionLeaseManager {
             );
 
             const stillOwner = (res.rows?.length || 0) > 0;
-            if (!stillOwner && this.ownsLease) {
-                this.ownsLease = false;
-                console.log(`🔄 Bail cédé à une nouvelle instance Render (${this.sessionId}) — arrêt silencieux des écritures/reconnexions sur cet ancien conteneur.`);
-                if (typeof this.onLeaseLost === 'function') {
-                    await this.onLeaseLost();
-                }
+            if (stillOwner) {
+                return true;
             }
-            return stillOwner;
+
+            // Vérifier s'il existe réellement un autre propriétaire actif en base
+            const currentRes = await this.dbContext.pool.query(
+                `SELECT owner_id, heartbeat_at, released_at,
+                        EXTRACT(EPOCH FROM (NOW() - heartbeat_at)) * 1000 AS age_ms
+                 FROM whatsapp_session_leases
+                 WHERE session_id = $1`,
+                [this.sessionId]
+            );
+
+            const row = currentRes.rows?.[0];
+            const anotherActiveOwner = Boolean(
+                row &&
+                row.owner_id !== this.instanceId &&
+                !row.released_at &&
+                Number(row.age_ms ?? 0) < this.staleLeaseMs
+            );
+
+            if (anotherActiveOwner) {
+                if (this.ownsLease) {
+                    this.ownsLease = false;
+                    console.log(`🔄 Bail cédé à une nouvelle instance Render (${this.sessionId}, nouveau=${row.owner_id}) — arrêt silencieux des écritures/reconnexions sur cet ancien conteneur.`);
+                    if (typeof this.onLeaseLost === 'function') {
+                        await this.onLeaseLost();
+                    }
+                }
+                return false;
+            }
+
+            // Aucun autre propriétaire actif (ligne absente après erreur transitoire ou bail expiré) : ré-acquérir
+            await this.ensureTable();
+            await this.dbContext.pool.query(
+                `INSERT INTO whatsapp_session_leases (session_id, owner_id, heartbeat_at, released_at)
+                 VALUES ($1, $2, NOW(), NULL)
+                 ON CONFLICT (session_id)
+                 DO UPDATE SET owner_id = EXCLUDED.owner_id, heartbeat_at = NOW(), released_at = NULL`,
+                [this.sessionId, this.instanceId]
+            );
+            this.ownsLease = true;
+            return true;
         } catch (err) {
             // En cas d'erreur réseau transitoire vers NeonDB, conserver l'état courant
             return this.ownsLease;
@@ -267,8 +304,62 @@ class SessionLeaseManager {
     }
 }
 
+/**
+ * Détecte de façon fiable si la WebSocket Baileys (WebSocketClient v6.x ou ws brut) est fermée.
+ */
+function isWebSocketClosed(sock) {
+    const ws = sock?.ws;
+    if (!ws) return false;
+    if (ws.isClosed === true || ws.isClosing === true) return true;
+    if (typeof ws.socket?.readyState === 'number' && ws.socket.readyState >= 2) return true;
+    if (typeof ws.readyState === 'number' && ws.readyState >= 2) return true;
+    return false;
+}
+
+const DEFAULT_FALLBACK_WA_VERSION = [2, 3000, 1057597896];
+let cachedLatestWaVersion = null;
+
+/**
+ * Résout la version WhatsApp Web active afin d'éviter l'erreur 405 (Connection Failure / client obsolète).
+ * `fetchLatestBaileysVersion()` interroge GitHub (souvent 404 ou figé), alors que
+ * `fetchLatestWaWebVersion()` interroge directement `web.whatsapp.com/sw.js`.
+ */
+async function resolveWhatsAppVersion({
+    fetchWaWebVersion,
+    fetchBaileysVersion,
+    timeoutMs = 6000
+} = {}) {
+    if (typeof fetchWaWebVersion === 'function') {
+        try {
+            const waInfo = await fetchWaWebVersion({ timeout: timeoutMs });
+            if (waInfo?.isLatest && Array.isArray(waInfo.version) && waInfo.version.length === 3) {
+                cachedLatestWaVersion = waInfo.version;
+                return { version: waInfo.version, source: 'wa_web_live' };
+            }
+        } catch (e) { }
+    }
+
+    if (typeof fetchBaileysVersion === 'function') {
+        try {
+            const bInfo = await fetchBaileysVersion({ timeout: timeoutMs });
+            if (bInfo?.isLatest && Array.isArray(bInfo.version) && bInfo.version.length === 3) {
+                cachedLatestWaVersion = bInfo.version;
+                return { version: bInfo.version, source: 'baileys_repo' };
+            }
+        } catch (e) { }
+    }
+
+    if (Array.isArray(cachedLatestWaVersion)) {
+        return { version: cachedLatestWaVersion, source: 'memory_cache' };
+    }
+
+    return { version: DEFAULT_FALLBACK_WA_VERSION, source: 'fallback_default' };
+}
+
 module.exports = {
     createInstanceId,
     classifyDisconnectAction,
+    isWebSocketClosed,
+    resolveWhatsAppVersion,
     SessionLeaseManager
 };

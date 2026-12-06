@@ -2,6 +2,7 @@ const {
     default: makeWASocket,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     Browsers
 } = require('@whiskeysockets/baileys');
 const express = require('express');
@@ -40,6 +41,8 @@ const {
 const {
     createInstanceId,
     classifyDisconnectAction,
+    isWebSocketClosed,
+    resolveWhatsAppVersion,
     SessionLeaseManager
 } = require('./src/session-resilience');
 
@@ -415,19 +418,17 @@ async function connectToWhatsApp() {
         const { state, saveCreds, clearState } = authStateInstance;
 
         if (state.creds) {
-            const hasIdentity = Boolean(state.creds.me || state.creds.myAppStateKeyId || state.creds.registrationId);
+            const hasIdentity = Boolean(state.creds.me?.id || state.creds.me);
             console.log(`🔍 Session "${config.sessionId}" : ${hasIdentity ? 'identité active (reconnexion sans QR)' : 'session vierge (QR requis)'}`);
         }
 
-        let version = [2, 3000, 1015901307];
-        try {
-            const vInfo = await fetchLatestBaileysVersion();
-            if (vInfo?.version) version = vInfo.version;
-        } catch (e) {
-            console.log('ℹ️ Version Baileys par défaut utilisée.');
-        }
+        const { version, source: versionSource } = await resolveWhatsAppVersion({
+            fetchWaWebVersion: fetchLatestWaWebVersion,
+            fetchBaileysVersion: fetchLatestBaileysVersion,
+            timeoutMs: 6000
+        });
 
-        console.log(`🔌 Initialisation socket ${config.appName} (v${version.join('.')}, instance=${instanceId})...`);
+        console.log(`🔌 Initialisation socket ${config.appName} (v${version.join('.')} via ${versionSource}, instance=${instanceId})...`);
 
         sock = makeWASocket({
             version,
@@ -471,6 +472,7 @@ async function connectToWhatsApp() {
 
             if (connection === 'close') {
                 botReady = false;
+                currentQrCode = null;
                 outboxQueue.pause();
 
                 if (isShuttingDown) {
@@ -653,10 +655,9 @@ function startConnectionWatchdog() {
         if (isShuttingDown || isConnecting) return;
         if (sessionLease && !sessionLease.ownsLease) return;
 
-        // Cas 1 : socket marqué prêt mais WebSocket silencieusement fermé (readyState 2=CLOSING, 3=CLOSED)
-        const wsState = sock?.ws?.readyState;
-        if (botReady && typeof wsState === 'number' && wsState >= 2) {
-            console.warn(`🩺 [Watchdog] WebSocket fermé silencieusement (readyState=${wsState}) — reconnexion automatique.`);
+        // Cas 1 : socket marqué prêt mais WebSocket silencieusement fermé (Baileys WebSocketClient)
+        if (botReady && isWebSocketClosed(sock)) {
+            console.warn('🩺 [Watchdog] WebSocket fermé silencieusement — reconnexion automatique.');
             botReady = false;
             if (outboxQueue) outboxQueue.pause();
             scheduleReconnect({ resetBackoff: true, explicitDelayMs: 2000, reason: 'watchdog_stale_ws' });
