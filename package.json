@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node --max-old-space-size=384 --optimize-for-size index.js",
     "test": "node --test tests/*.test.js",
-    "check:db": "node check_neondb.js"
+    "check:db": "node check_neondb.js",
+    "postinstall": "node scripts/patch-baileys-success-ack.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.9",

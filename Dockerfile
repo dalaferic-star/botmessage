@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 COPY package*.json ./
+COPY scripts/patch-baileys-success-ack.js ./scripts/patch-baileys-success-ack.js
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY . .
