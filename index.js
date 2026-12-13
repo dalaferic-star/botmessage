@@ -1125,6 +1125,49 @@ app.post('/api/outbox/clear', apiRateLimitMiddleware, checkApiSecret, async (req
     });
 });
 
+app.post('/api/outbox/retry-failed', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
+    try {
+        if (!outboxQueue) {
+            return res.status(503).json({ success: false, error: 'File sortante non initialisée' });
+        }
+        const dryRun = req.body?.dryRun !== false;
+        const includeManuallyCleared = req.body?.includeManuallyCleared === true;
+        const limit = req.body?.limit;
+        const maxAgeHours = req.body?.maxAgeHours;
+
+        const result = await outboxQueue.retryFailed({
+            dryRun,
+            includeManuallyCleared,
+            limit,
+            maxAgeHours,
+            optOutStore
+        });
+
+        if (!dryRun && result.requeuedCount > 0) {
+            console.log(
+                `🔁 [Outbox] ${result.requeuedCount} message(s) en échec remis en file (pending) — rythme anti-ban actif (vagues de ${humanPacing.batchRestEvery}, >= ${Math.round(globalSendGate.minDifferentRecipientGapMs / 1000)}s, pause ${Math.round(humanPacing.batchRestMinMs / 60000)}–${Math.round(humanPacing.batchRestMaxMs / 60000)} min).`
+            );
+        }
+
+        return res.json({
+            success: true,
+            ...result,
+            pacing: {
+                batchRestEvery: humanPacing.batchRestEvery,
+                minRecipientGapSec: Math.round(globalSendGate.minDifferentRecipientGapMs / 1000),
+                interMessageDelaySec: `${Math.round(humanPacing.minInterMessageMs / 1000)}-${Math.round(humanPacing.maxInterMessageMs / 1000)}`,
+                batchRestMinutes: `${Math.round(humanPacing.batchRestMinMs / 60000)}-${Math.round(humanPacing.batchRestMaxMs / 60000)}`,
+                hourlyLimit: humanPacing.hourlyLimit,
+                dailyLimit: humanPacing.dailyLimit,
+                activeWindowBenin: `${String(humanPacing.activeHourStart).padStart(2, '0')}h00–${String(humanPacing.activeHourEnd).padStart(2, '0')}h00 (UTC+${humanPacing.utcOffsetHours})`
+            }
+        });
+    } catch (err) {
+        console.error('❌ Erreur /api/outbox/retry-failed :', err.message);
+        return res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 // Gestionnaire d'erreurs Express (dont erreurs CORS)
 app.use((err, req, res, next) => {
     if (err?.message?.startsWith('Origine CORS non autorisée')) {
@@ -1162,6 +1205,7 @@ async function bootstrap() {
         maxRetries: config.maxQueueRetries,
         pacingController: humanPacing,
         sendGate: globalSendGate,
+        optOutStore,
         sender: deliverOutboxJob,
         onJobStatus: async ({ job, status, result, error }) => {
             if (!job.providerRef) return;

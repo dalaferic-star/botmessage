@@ -704,3 +704,143 @@ test('human-behavior — hydratation PostgreSQL post-redémarrage & coupe-circui
     assert.equal(sleeps.length, 1);
     assert.ok(sleeps[0] >= 6000, `attendu >= 6000ms, reçu ${sleeps[0]}ms`);
 });
+
+test('storage — OutboxQueue.retryFailed prévisualise, filtre STOP/purges manuelles, remet en file PG et respecte les vagues de 3 / pause 8 min', async () => {
+    const { HumanPacingController } = require('../src/human-behavior');
+    const optOut = new OptOutStore({ sessionId: 'edu_ia_benin_whatsapp', dbContext: { active: false, pool: null } });
+    await optOut.optOut('2290197000099');
+
+    // Simuler une table whatsapp_outbox PostgreSQL avec différents motifs d'échec
+    const fakeRows = [
+        {
+            id: 'job-fail-1',
+            provider_ref: 'auto-low-credit:bw-1:u1:attempt:1',
+            phone: '2290197000001',
+            legacy_fallback: null,
+            payload_json: JSON.stringify([{ kind: 'text', text: 'Relance 1' }]),
+            status: 'failed',
+            attempts: 1,
+            last_error: 'bad-request',
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:01:00Z'
+        },
+        {
+            id: 'job-fail-2',
+            provider_ref: 'auto-dormant-j3:u2:attempt:1',
+            phone: '2290197000002',
+            legacy_fallback: null,
+            payload_json: JSON.stringify([{ kind: 'text', text: 'Relance 2' }]),
+            status: 'failed',
+            attempts: 2,
+            last_error: 'bad-request',
+            created_at: '2026-12-12T10:02:00Z',
+            updated_at: '2026-12-12T10:03:00Z'
+        },
+        {
+            id: 'job-fail-optout',
+            provider_ref: 'auto-low-credit:bw-1:u99:attempt:1',
+            phone: '2290197000099',
+            legacy_fallback: null,
+            payload_json: JSON.stringify([{ kind: 'text', text: 'Opted out' }]),
+            status: 'failed',
+            attempts: 1,
+            last_error: 'bad-request',
+            created_at: '2026-12-12T10:04:00Z',
+            updated_at: '2026-12-12T10:05:00Z'
+        },
+        {
+            id: 'job-fail-cleared',
+            provider_ref: 'camp:old:u3',
+            phone: '2290197000003',
+            legacy_fallback: null,
+            payload_json: JSON.stringify([{ kind: 'text', text: 'Purgé' }]),
+            status: 'failed',
+            attempts: 0,
+            last_error: 'meta_restriction_emergency_clear',
+            created_at: '2026-12-12T10:06:00Z',
+            updated_at: '2026-12-12T10:07:00Z'
+        }
+    ];
+
+    const fakePool = {
+        async query(sql, params) {
+            if (/SELECT id, provider_ref, phone/.test(sql)) {
+                return { rows: fakeRows.filter((r) => r.status === 'failed') };
+            }
+            if (/UPDATE whatsapp_outbox\s+SET status = 'pending', attempts = 0/.test(sql)) {
+                const ids = new Set(params[1]);
+                const updated = [];
+                for (const row of fakeRows) {
+                    if (row.status === 'failed' && ids.has(row.id)) {
+                        row.status = 'pending';
+                        row.attempts = 0;
+                        row.last_error = null;
+                        updated.push(row);
+                    }
+                }
+                return { rows: updated, rowCount: updated.length };
+            }
+            return { rows: [], rowCount: 0 };
+        }
+    };
+
+    // Heure active Bénin (10h30 WAT = 09h30 UTC), vague de 3 + pause 8 min
+    const now = Date.UTC(2026, 11, 13, 9, 30, 0);
+    const pacing = new HumanPacingController({
+        enabled: true,
+        minInterMessageMs: 8000,
+        maxInterMessageMs: 8000,
+        batchRestEvery: 3,
+        batchRestMinMs: 480000,
+        batchRestMaxMs: 480000,
+        nowFn: () => now
+    });
+
+    const queue = new OutboxQueue({
+        sessionId: 'edu_ia_benin_whatsapp',
+        dbContext: { active: true, pool: fakePool },
+        pacingController: pacing,
+        optOutStore: optOut,
+        sender: async () => ({ jid: 'ok', messageIds: ['m1'] })
+    });
+    // Garder la file en pause pour inspecter la remise en file sans lancer de timers asynchrones
+    queue.pause(true);
+
+    // 1. Aperçu dryRun par défaut : exclut STOP (1) et purge manuelle (1), garde les 2 bad-request
+    const preview = await queue.retryFailed({ dryRun: true });
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.totalFailed, 4);
+    assert.equal(preview.eligibleCount, 2);
+    assert.equal(preview.wouldRequeueCount, 2);
+    assert.equal(preview.excludedOptedOutCount, 1);
+    assert.equal(preview.excludedManuallyClearedCount, 1);
+    assert.equal(preview.queueLength, 0);
+    assert.equal(preview.errorBreakdown[0].error, 'bad-request');
+    assert.equal(preview.errorBreakdown[0].count, 3);
+
+    // 2. Aperçu avec includeManuallyCleared=true -> 3 éligibles (toujours sans le STOP)
+    const previewWithCleared = await queue.retryFailed({ dryRun: true, includeManuallyCleared: true });
+    assert.equal(previewWithCleared.eligibleCount, 3);
+    assert.equal(previewWithCleared.excludedOptedOutCount, 1);
+    assert.equal(previewWithCleared.excludedManuallyClearedCount, 0);
+
+    // 3. Exécution réelle (sans les purges manuelles) -> remet exactement les 2 en pending + mémoire RAM
+    const executed = await queue.retryFailed({ dryRun: false, includeManuallyCleared: false });
+    assert.equal(executed.dryRun, false);
+    assert.equal(executed.requeuedCount, 2);
+    assert.deepEqual(executed.requeuedJobIds, ['job-fail-1', 'job-fail-2']);
+    assert.deepEqual(executed.requeuedProviderRefs, [
+        'auto-low-credit:bw-1:u1:attempt:1',
+        'auto-dormant-j3:u2:attempt:1'
+    ]);
+    assert.equal(queue.length, 2);
+    assert.equal(fakeRows[0].status, 'pending');
+    assert.equal(fakeRows[1].status, 'pending');
+    assert.equal(fakeRows[2].status, 'failed'); // STOP jamais remis en file
+    assert.equal(fakeRows[3].status, 'failed'); // purge manuelle exclue
+
+    // 4. Un 2e appel immédiat ne duplique rien (0 nouveaux éligibles)
+    const secondCall = await queue.retryFailed({ dryRun: false, includeManuallyCleared: false });
+    assert.equal(secondCall.requeuedCount, 0);
+    assert.equal(queue.length, 2);
+});

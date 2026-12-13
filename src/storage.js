@@ -519,12 +519,28 @@ function isPermanentRequestError(err) {
     return code === 400 || message === 'bad-request' || message.includes('bad request');
 }
 
+function isManuallyClearedReason(lastError) {
+    const normalized = String(lastError || '').trim().toLowerCase();
+    if (!normalized) return false;
+    return (
+        normalized === 'admin_emergency_clear' ||
+        normalized === 'meta_restriction_emergency_clear' ||
+        normalized.startsWith('manual_clear') ||
+        normalized.includes('emergency_clear')
+    );
+}
+
+function isOptOutErrorReason(lastError) {
+    const normalized = String(lastError || '').trim().toLowerCase();
+    return normalized.includes('désinscrit') || normalized.includes('desinscrit') || normalized.includes('opt-out') || normalized.includes('opt_out');
+}
+
 /**
  * File d'envoi asynchrone avec persistance PostgreSQL (fallback mémoire), idempotence (provider_ref)
  * et tentatives bornées avec backoff exponentiel + persistance anti-ban entre redémarrages.
  */
 class OutboxQueue {
-    constructor({ sessionId, dbContext, sendIntervalMs = 6000, maxRetries = 2, sender, onJobStatus, pacingController = null, sendGate = null }) {
+    constructor({ sessionId, dbContext, sendIntervalMs = 6000, maxRetries = 2, sender, onJobStatus, pacingController = null, sendGate = null, optOutStore = null }) {
         this.sessionId = sessionId;
         this.dbContext = dbContext;
         this.sendIntervalMs = Math.max(5000, Number(sendIntervalMs) || 6000);
@@ -533,8 +549,10 @@ class OutboxQueue {
         this.onJobStatus = onJobStatus;
         this.pacingController = pacingController;
         this.sendGate = sendGate;
+        this.optOutStore = optOutStore;
 
         this.jobs = [];
+        this.failedJobs = [];
         this.providerRefIndex = new Map();
         this.waiters = new Map();
         this.processing = false;
@@ -739,6 +757,19 @@ class OutboxQueue {
                 }
 
                 const [job] = this.jobs.splice(chosenIndex, 1);
+
+                // Défense en profondeur : ne jamais expédier un job remis en file pour un numéro désinscrit (STOP)
+                if (this.optOutStore && typeof this.optOutStore.isOptedOut === 'function' && this.optOutStore.isOptedOut(job.phone)) {
+                    const optOutMsg = 'Destinataire désinscrit (STOP)';
+                    job.status = 'failed';
+                    this._rememberFailedJob(job, optOutMsg);
+                    await this._updateDbStatus(job, 'failed', optOutMsg);
+                    if (this.onJobStatus) {
+                        await this.onJobStatus({ job, status: 'failed', error: optOutMsg });
+                    }
+                    continue;
+                }
+
                 job.status = 'processing';
                 job.attempts += 1;
                 await this._updateDbStatus(job, 'processing', null);
@@ -789,6 +820,7 @@ class OutboxQueue {
 
                     if (isPermanentRequestError(err)) {
                         job.status = 'failed';
+                        this._rememberFailedJob(job, errMsg);
                         await this._updateDbStatus(job, 'failed', errMsg);
 
                         const waiter = this.waiters.get(job.id);
@@ -810,6 +842,7 @@ class OutboxQueue {
                         }, backoffMs);
                     } else {
                         job.status = 'failed';
+                        this._rememberFailedJob(job, errMsg);
                         await this._updateDbStatus(job, 'failed', errMsg);
 
                         const waiter = this.waiters.get(job.id);
@@ -863,11 +896,33 @@ class OutboxQueue {
         this.trigger();
     }
 
+    _rememberFailedJob(job, lastError) {
+        const entry = {
+            id: job.id,
+            providerRef: job.providerRef || null,
+            phone: job.phone,
+            legacyFallback: job.legacyFallback || null,
+            items: job.items,
+            lastError: lastError || null,
+            updatedAt: new Date().toISOString()
+        };
+        const idx = this.failedJobs.findIndex((item) => item.id === job.id);
+        if (idx >= 0) {
+            this.failedJobs[idx] = entry;
+        } else {
+            this.failedJobs.push(entry);
+            if (this.failedJobs.length > 500) {
+                this.failedJobs.shift();
+            }
+        }
+    }
+
     async clearPending(reason = 'admin_emergency_clear') {
         const clearedCount = this.jobs.length;
         const clearedJobs = this.jobs.splice(0, this.jobs.length);
         for (const job of clearedJobs) {
             job.status = 'cancelled';
+            this._rememberFailedJob(job, reason);
             const waiter = this.waiters.get(job.id);
             if (waiter) {
                 this.waiters.delete(job.id);
@@ -888,6 +943,213 @@ class OutboxQueue {
         return { clearedCount };
     }
 
+    /**
+     * Prévisualise (dryRun=true par défaut) ou remet en file (`status='pending'`, `attempts=0`)
+     * les messages `failed` éligibles, en excluant les désinscrits (STOP) et, par défaut,
+     * les purges volontaires (`admin_emergency_clear` / `meta_restriction_emergency_clear`).
+     * Tous les jobs remis en file respectent intégralement HumanPacingController et GlobalHumanSendGate
+     * (vagues de 3, >= 8s / 15-35s d'écart, pause 8-12 min, 12/h, 35/j, 08h-20h).
+     */
+    async retryFailed({
+        dryRun = true,
+        includeManuallyCleared = false,
+        limit = 200,
+        maxAgeHours = null,
+        optOutStore = this.optOutStore
+    } = {}) {
+        const isDryRun = dryRun !== false;
+        const includeCleared = includeManuallyCleared === true;
+        const safeLimit = Math.min(500, Math.max(1, Number.parseInt(String(limit ?? 200), 10) || 200));
+        const parsedAgeHours = maxAgeHours === null || maxAgeHours === undefined || maxAgeHours === ''
+            ? null
+            : Math.max(1, Math.min(24 * 90, Number.parseInt(String(maxAgeHours), 10) || 0));
+
+        let rows = [];
+        const hasPg = Boolean(this.dbContext?.active && this.dbContext?.pool);
+
+        if (hasPg) {
+            const params = [this.sessionId];
+            let ageClause = '';
+            if (parsedAgeHours) {
+                params.push(parsedAgeHours);
+                ageClause = ` AND updated_at >= NOW() - ($${params.length} * INTERVAL '1 hour')`;
+            }
+            const res = await this.dbContext.pool.query(
+                `SELECT id, provider_ref, phone, legacy_fallback, payload_json, last_error, created_at, updated_at
+                 FROM whatsapp_outbox
+                 WHERE session_id = $1
+                   AND status = 'failed'${ageClause}
+                 ORDER BY created_at ASC
+                 LIMIT 1000`,
+                params
+            );
+            rows = (res.rows || []).map((row) => ({
+                id: row.id,
+                providerRef: row.provider_ref || null,
+                phone: row.phone,
+                legacyFallback: row.legacy_fallback || null,
+                payloadJson: row.payload_json,
+                lastError: row.last_error || null,
+                createdAt: row.created_at || null,
+                updatedAt: row.updated_at || null
+            }));
+        } else {
+            const cutoffMs = parsedAgeHours ? Date.now() - parsedAgeHours * 3600 * 1000 : null;
+            rows = this.failedJobs
+                .filter((item) => {
+                    if (!cutoffMs) return true;
+                    const ts = Date.parse(String(item.updatedAt || ''));
+                    return !Number.isFinite(ts) || ts >= cutoffMs;
+                })
+                .map((item) => ({
+                    id: item.id,
+                    providerRef: item.providerRef || null,
+                    phone: item.phone,
+                    legacyFallback: item.legacyFallback || null,
+                    items: item.items,
+                    lastError: item.lastError || null,
+                    createdAt: item.updatedAt || null,
+                    updatedAt: item.updatedAt || null
+                }));
+        }
+
+        const errorCounts = new Map();
+        const eligible = [];
+        let excludedManuallyClearedCount = 0;
+        let excludedOptedOutCount = 0;
+
+        for (const row of rows) {
+            const rawError = String(row.lastError || 'unknown_error').trim() || 'unknown_error';
+            const manuallyCleared = isManuallyClearedReason(rawError);
+            const prevEntry = errorCounts.get(rawError) || { error: rawError, count: 0, manuallyCleared };
+            prevEntry.count += 1;
+            errorCounts.set(rawError, prevEntry);
+
+            const isOptedOut = Boolean(
+                isOptOutErrorReason(rawError) ||
+                (optOutStore && typeof optOutStore.isOptedOut === 'function' && optOutStore.isOptedOut(row.phone))
+            );
+            if (isOptedOut) {
+                excludedOptedOutCount += 1;
+                continue;
+            }
+            if (manuallyCleared && !includeCleared) {
+                excludedManuallyClearedCount += 1;
+                continue;
+            }
+            eligible.push(row);
+        }
+
+        const errorBreakdown = Array.from(errorCounts.values()).sort((a, b) => b.count - a.count);
+        const selected = eligible.slice(0, safeLimit);
+
+        const buildSample = (list) =>
+            list.slice(0, 10).map((item) => ({
+                id: item.id,
+                providerRef: item.providerRef,
+                phone: item.phone ? `${String(item.phone).slice(0, 5)}***${String(item.phone).slice(-2)}` : '***',
+                lastError: item.lastError || 'unknown_error',
+                updatedAt: item.updatedAt
+            }));
+
+        if (isDryRun) {
+            return {
+                dryRun: true,
+                totalFailed: rows.length,
+                eligibleCount: eligible.length,
+                wouldRequeueCount: selected.length,
+                requeuedCount: 0,
+                excludedManuallyClearedCount,
+                excludedOptedOutCount,
+                errorBreakdown,
+                sample: buildSample(selected),
+                queueLength: this.jobs.length,
+                paused: this.paused,
+                manuallyPaused: this.manuallyPaused
+            };
+        }
+
+        const selectedIds = selected.map((item) => item.id);
+        let rowsToEnqueue = [];
+
+        if (selectedIds.length > 0) {
+            if (hasPg) {
+                const updatedRes = await this.dbContext.pool.query(
+                    `UPDATE whatsapp_outbox
+                     SET status = 'pending', attempts = 0, last_error = NULL, updated_at = NOW()
+                     WHERE session_id = $1
+                       AND status = 'failed'
+                       AND id = ANY($2::varchar[])
+                     RETURNING id, provider_ref, phone, legacy_fallback, payload_json`,
+                    [this.sessionId, selectedIds]
+                );
+                rowsToEnqueue = (updatedRes.rows || []).map((row) => ({
+                    id: row.id,
+                    providerRef: row.provider_ref || null,
+                    phone: row.phone,
+                    legacyFallback: row.legacy_fallback || null,
+                    items: typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json
+                }));
+            } else {
+                const selectedSet = new Set(selectedIds);
+                rowsToEnqueue = selected.map((item) => ({
+                    id: item.id,
+                    providerRef: item.providerRef || null,
+                    phone: item.phone,
+                    legacyFallback: item.legacyFallback || null,
+                    items: item.items
+                }));
+                this.failedJobs = this.failedJobs.filter((item) => !selectedSet.has(item.id));
+            }
+        }
+
+        const existingIds = new Set(this.jobs.map((j) => j.id));
+        const requeuedJobIds = [];
+        const requeuedProviderRefs = [];
+
+        for (const item of rowsToEnqueue) {
+            requeuedJobIds.push(item.id);
+            if (item.providerRef) requeuedProviderRefs.push(item.providerRef);
+            if (existingIds.has(item.id)) continue;
+            const job = {
+                id: item.id,
+                providerRef: item.providerRef,
+                phone: item.phone,
+                legacyFallback: item.legacyFallback,
+                items: Array.isArray(item.items) ? item.items : [],
+                isSync: false,
+                status: 'pending',
+                attempts: 0
+            };
+            this.jobs.push(job);
+            existingIds.add(job.id);
+            if (job.providerRef) {
+                this.providerRefIndex.set(job.providerRef, job);
+            }
+        }
+
+        if (requeuedJobIds.length > 0) {
+            this.trigger();
+        }
+
+        return {
+            dryRun: false,
+            totalFailed: rows.length,
+            eligibleCount: eligible.length,
+            wouldRequeueCount: selected.length,
+            requeuedCount: requeuedJobIds.length,
+            requeuedJobIds,
+            requeuedProviderRefs,
+            excludedManuallyClearedCount,
+            excludedOptedOutCount,
+            errorBreakdown,
+            sample: buildSample(selected),
+            queueLength: this.jobs.length,
+            paused: this.paused,
+            manuallyPaused: this.manuallyPaused
+        };
+    }
+
     get length() {
         return this.jobs.length;
     }
@@ -896,6 +1158,7 @@ class OutboxQueue {
 module.exports = {
     initDatabase,
     splitStorageKeyId,
+    isManuallyClearedReason,
     useHybridAuthState,
     OptOutStore,
     OutboxQueue
