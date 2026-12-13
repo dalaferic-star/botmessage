@@ -1,12 +1,36 @@
 const fs = require('fs');
 const crypto = require('crypto');
 const { Pool } = require('pg');
-const {
-    useMultiFileAuthState,
-    BufferJSON,
-    initAuthCreds,
-    proto
-} = require('@whiskeysockets/baileys');
+const { loadBaileys } = require('./baileys-loader');
+
+// Préfixes connus de clés Signal/Baileys v6 & v7 (triés du plus long au plus court pour éviter les collisions de préfixe)
+const KNOWN_SIGNAL_KEY_TYPES = [
+    'app-state-sync-version',
+    'app-state-sync-key',
+    'sender-key-memory',
+    'message-secret',
+    'device-list',
+    'lid-mapping',
+    'sender-key',
+    'pre-key',
+    'tctoken',
+    'session'
+];
+
+function splitStorageKeyId(keyId) {
+    if (!keyId || keyId === 'creds') return null;
+    for (const type of KNOWN_SIGNAL_KEY_TYPES) {
+        const prefix = `${type}-`;
+        if (keyId.startsWith(prefix) && keyId.length > prefix.length) {
+            return { category: type, id: keyId.slice(prefix.length) };
+        }
+    }
+    const dashIdx = keyId.indexOf('-');
+    if (dashIdx > 0 && dashIdx < keyId.length - 1) {
+        return { category: keyId.slice(0, dashIdx), id: keyId.slice(dashIdx + 1) };
+    }
+    return null;
+}
 
 /**
  * Initialise un pool PostgreSQL partagé (sessions, baux, opt-outs, outbox) avec tolérance
@@ -118,6 +142,8 @@ async function initDatabase(pgConfig, { maxAttempts = 4, baseDelayMs = 2000, sle
  * du nouveau conteneur lors d'un redéploiement.
  */
 async function useHybridAuthState({ sessionId, authDir, dbContext, canWriteDb = () => true }) {
+    const { useMultiFileAuthState, BufferJSON, initAuthCreds, proto } = await loadBaileys();
+
     if (!fs.existsSync(authDir)) {
         fs.mkdirSync(authDir, { recursive: true });
     }
@@ -167,12 +193,10 @@ async function useHybridAuthState({ sessionId, authDir, dbContext, canWriteDb = 
                     cache.set(row.key_id, parsed);
 
                     if (row.key_id !== 'creds') {
-                        const dashIdx = row.key_id.indexOf('-');
-                        if (dashIdx > 0) {
-                            const category = row.key_id.slice(0, dashIdx);
-                            const id = row.key_id.slice(dashIdx + 1);
-                            if (!keysToMirror[category]) keysToMirror[category] = {};
-                            keysToMirror[category][id] = parsed;
+                        const split = splitStorageKeyId(row.key_id);
+                        if (split) {
+                            if (!keysToMirror[split.category]) keysToMirror[split.category] = {};
+                            keysToMirror[split.category][split.id] = parsed;
                         }
                     }
                 } catch (e) { }
@@ -348,6 +372,45 @@ async function useHybridAuthState({ sessionId, authDir, dbContext, canWriteDb = 
                         }
                     }
                     await Promise.all(tasks);
+                },
+                listIds: async function* (type) {
+                    const seen = new Set();
+                    const prefix = `${type}-`;
+                    for (const keyId of cache.keys()) {
+                        if (keyId.startsWith(prefix)) {
+                            const id = keyId.slice(prefix.length);
+                            if (!seen.has(id)) {
+                                seen.add(id);
+                                yield id;
+                            }
+                        }
+                    }
+                    if (typeof localAuthState.state.keys.listIds === 'function') {
+                        for await (const id of localAuthState.state.keys.listIds(type)) {
+                            if (!seen.has(id)) {
+                                seen.add(id);
+                                yield id;
+                            }
+                        }
+                    }
+                },
+                clear: async () => {
+                    for (const keyId of Array.from(cache.keys())) {
+                        if (keyId !== 'creds') cache.delete(keyId);
+                    }
+                    if (typeof localAuthState.state.keys.clear === 'function') {
+                        try {
+                            await localAuthState.state.keys.clear();
+                        } catch (e) { }
+                    }
+                    if (dbActive && pool && canWriteDb()) {
+                        try {
+                            await pool.query(
+                                "DELETE FROM whatsapp_sessions WHERE session_id = $1 AND key_id <> 'creds'",
+                                [sessionId]
+                            );
+                        } catch (e) { }
+                    }
                 }
             }
         },
@@ -449,6 +512,12 @@ class OptOutStore {
 }
 
 const { isMetaRestrictionError } = require('./human-behavior');
+
+function isPermanentRequestError(err) {
+    const code = Number(err?.output?.statusCode ?? err?.statusCode ?? err?.data ?? 0);
+    const message = String(err?.message || err || '').trim().toLowerCase();
+    return code === 400 || message === 'bad-request' || message.includes('bad request');
+}
 
 /**
  * File d'envoi asynchrone avec persistance PostgreSQL (fallback mémoire), idempotence (provider_ref)
@@ -718,7 +787,20 @@ class OutboxQueue {
                         break;
                     }
 
-                    if (job.attempts < this.maxRetries) {
+                    if (isPermanentRequestError(err)) {
+                        job.status = 'failed';
+                        await this._updateDbStatus(job, 'failed', errMsg);
+
+                        const waiter = this.waiters.get(job.id);
+                        if (waiter) {
+                            this.waiters.delete(job.id);
+                            waiter.reject(err);
+                        }
+
+                        if (this.onJobStatus) {
+                            await this.onJobStatus({ job, status: 'failed', error: errMsg });
+                        }
+                    } else if (job.attempts < this.maxRetries) {
                         job.status = 'pending';
                         await this._updateDbStatus(job, 'pending', errMsg);
                         const backoffMs = Math.min(2000 * Math.pow(2, job.attempts - 1), 15000);
@@ -813,6 +895,7 @@ class OutboxQueue {
 
 module.exports = {
     initDatabase,
+    splitStorageKeyId,
     useHybridAuthState,
     OptOutStore,
     OutboxQueue

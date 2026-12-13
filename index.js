@@ -1,10 +1,4 @@
-const {
-    default: makeWASocket,
-    DisconnectReason,
-    fetchLatestBaileysVersion,
-    fetchLatestWaWebVersion,
-    Browsers
-} = require('@whiskeysockets/baileys');
+const { loadBaileys } = require('./src/baileys-loader');
 const express = require('express');
 const cors = require('cors');
 const pino = require('pino');
@@ -156,6 +150,8 @@ let lastDisconnectReason = null;
 let lastConnectedAt = null;
 let reconnectTimer = null;
 let watchdogTimer = null;
+let stableConnectionTimer = null;
+const STABLE_CONNECTION_RESET_MS = 60_000;
 
 let dbContext = { pool: null, active: false, status: 'Initialisation...' };
 let sessionLease = null;
@@ -258,7 +254,16 @@ async function deliverOutboxJob(job) {
                 maxTypingMs: config.humanTypingMaxMs
             });
             console.log(`📤 [${config.appName}] Envoi (${item.kind}) vers ${resolvedJid}`);
-            return sock.sendMessage(resolvedJid, content);
+            try {
+                return await sock.sendMessage(resolvedJid, content);
+            } catch (sendErr) {
+                const status = sendErr?.output?.statusCode ?? sendErr?.data ?? 'n/a';
+                const frame = String(sendErr?.stack || '').split('\n')[1]?.trim() || '';
+                console.error(
+                    `❌ [${config.appName}] Échec sock.sendMessage vers ${resolvedJid} (${sendErr?.message || sendErr}, code=${status}) ${frame}`
+                );
+                throw sendErr;
+            }
         });
         rememberSentMessage(sent);
         if (sent?.key?.id) {
@@ -380,7 +385,11 @@ async function stepDownAsSupersededInstance() {
     if (sock) {
         try {
             sock.ev.removeAllListeners();
-            sock.end(undefined);
+            if (typeof sock.destroy === 'function') {
+                await sock.destroy();
+            } else {
+                sock.end(undefined);
+            }
         } catch (e) { }
         sock = null;
     }
@@ -400,10 +409,22 @@ async function connectToWhatsApp() {
 
     isConnecting = true;
     try {
+        const {
+            makeWASocket,
+            DisconnectReason,
+            fetchLatestBaileysVersion,
+            fetchLatestWaWebVersion,
+            Browsers
+        } = await loadBaileys();
+
         if (sock) {
             try {
                 sock.ev.removeAllListeners();
-                sock.end(undefined);
+                if (typeof sock.destroy === 'function') {
+                    await sock.destroy();
+                } else {
+                    sock.end(undefined);
+                }
             } catch (e) { }
             sock = null;
         }
@@ -459,7 +480,12 @@ async function connectToWhatsApp() {
             if (connection === 'open') {
                 botReady = true;
                 currentQrCode = null;
-                reconnectAttempts = 0;
+                if (stableConnectionTimer) clearTimeout(stableConnectionTimer);
+                stableConnectionTimer = setTimeout(() => {
+                    stableConnectionTimer = null;
+                    if (botReady) reconnectAttempts = 0;
+                }, STABLE_CONNECTION_RESET_MS);
+                if (typeof stableConnectionTimer.unref === 'function') stableConnectionTimer.unref();
                 consecutive401Count = 0;
                 lastConnectedAt = new Date().toISOString();
                 console.log(`✅ ${config.appName} WhatsApp connecté et opérationnel (instance=${instanceId}).`);
@@ -473,6 +499,10 @@ async function connectToWhatsApp() {
             if (connection === 'close') {
                 botReady = false;
                 currentQrCode = null;
+                if (stableConnectionTimer) {
+                    clearTimeout(stableConnectionTimer);
+                    stableConnectionTimer = null;
+                }
                 outboxQueue.pause();
 
                 if (isShuttingDown) {
@@ -924,7 +954,11 @@ app.post('/reset-session', checkAdminSecret, async (req, res) => {
     if (sock) {
         try {
             sock.ev.removeAllListeners();
-            sock.end(undefined);
+            if (typeof sock.destroy === 'function') {
+                await sock.destroy();
+            } else {
+                sock.end(undefined);
+            }
         } catch (e) { }
         sock = null;
     }

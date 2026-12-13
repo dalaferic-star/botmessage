@@ -1,4 +1,4 @@
-const { downloadMediaMessage, getContentType } = require('@whiskeysockets/baileys');
+const { loadBaileys } = require('./baileys-loader');
 
 /**
  * Déballe les wrappers Baileys (ephemeralMessage, viewOnceMessage, documentWithCaptionMessage, etc.).
@@ -36,9 +36,10 @@ function toNumericFileLength(fileLength) {
     return null;
 }
 
-async function tryDownloadMedia(rawMsg, sock, maxMediaBytes, downloader = downloadMediaMessage) {
+async function tryDownloadMedia(rawMsg, sock, maxMediaBytes, downloader) {
     try {
-        const buffer = await downloader(
+        const dlFn = downloader || (await loadBaileys()).downloadMediaMessage;
+        const buffer = await dlFn(
             rawMsg,
             'buffer',
             {},
@@ -69,7 +70,7 @@ async function parseIncomingMessage(rawMsg, sock, options = {}) {
     const {
         enableMediaDownload = true,
         maxMediaBytes = 5 * 1024 * 1024,
-        downloader = downloadMediaMessage
+        downloader = null
     } = options;
 
     const unwrapped = unwrapMessageContent(rawMsg?.message);
@@ -77,6 +78,7 @@ async function parseIncomingMessage(rawMsg, sock, options = {}) {
         return { messageType: 'unknown', text: '', interactive: null, media: null };
     }
 
+    const { getContentType } = await loadBaileys();
     const contentType = getContentType(unwrapped);
 
     // 1. Texte simple ou étendu

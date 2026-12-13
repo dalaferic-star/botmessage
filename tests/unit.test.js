@@ -611,6 +611,36 @@ test('session-resilience — resolveWhatsAppVersion privilégie wa.web live quan
     assert.equal(cached.source, 'memory_cache');
 });
 
+test('storage & baileys v7 — splitStorageKeyId préserve les préfixes multi-tirets (lid-mapping, pre-key, message-secret)', async () => {
+    const { splitStorageKeyId } = require('../src/storage');
+    const { loadBaileys } = require('../src/baileys-loader');
+
+    assert.deepEqual(splitStorageKeyId('pre-key-42'), { category: 'pre-key', id: '42' });
+    assert.deepEqual(splitStorageKeyId('lid-mapping-2290195864403_reverse'), {
+        category: 'lid-mapping',
+        id: '2290195864403_reverse'
+    });
+    assert.deepEqual(splitStorageKeyId('app-state-sync-key-AAAA'), {
+        category: 'app-state-sync-key',
+        id: 'AAAA'
+    });
+    assert.deepEqual(splitStorageKeyId('message-secret-3EB01234'), {
+        category: 'message-secret',
+        id: '3EB01234'
+    });
+    assert.deepEqual(splitStorageKeyId('sender-key-memory-group@g.us'), {
+        category: 'sender-key-memory',
+        id: 'group@g.us'
+    });
+    assert.equal(splitStorageKeyId('creds'), null);
+
+    const baileys = await loadBaileys();
+    assert.equal(typeof baileys.makeWASocket, 'function');
+    assert.equal(typeof baileys.fetchLatestWaWebVersion, 'function');
+    assert.equal(typeof baileys.useMultiFileAuthState, 'function');
+    assert.equal(typeof baileys.downloadMediaMessage, 'function');
+});
+
 test('human-behavior — hydratation PostgreSQL post-redémarrage & coupe-circuit restriction Meta (429/403)', async () => {
     const {
         HumanPacingController,

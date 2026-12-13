@@ -316,7 +316,7 @@ function isWebSocketClosed(sock) {
     return false;
 }
 
-const DEFAULT_FALLBACK_WA_VERSION = [2, 3000, 1057597896];
+const DEFAULT_FALLBACK_WA_VERSION = [2, 3000, 1058806313];
 let cachedLatestWaVersion = null;
 
 /**
