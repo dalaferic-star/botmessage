@@ -2,6 +2,19 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const { loadBaileys } = require('./baileys-loader');
+const { formatPhoneNumber } = require('./phone');
+
+function expandOptOutPhoneVariants(rawPhone) {
+    const rawDigits = String(rawPhone || '').replace(/\D/g, '');
+    if (!rawDigits) return [];
+    const variants = new Set([rawDigits]);
+    const formatted = formatPhoneNumber(rawPhone);
+    if (formatted?.isValid) {
+        if (formatted.full) variants.add(formatted.full);
+        if (formatted.legacyFallback) variants.add(formatted.legacyFallback);
+    }
+    return Array.from(variants);
+}
 
 // Préfixes connus de clés Signal/Baileys v6 & v7 (triés du plus long au plus court pour éviter les collisions de préfixe)
 const KNOWN_SIGNAL_KEY_TYPES = [
@@ -448,6 +461,7 @@ class OptOutStore {
         this.sessionId = sessionId;
         this.dbContext = dbContext;
         this.set = new Set();
+        this.feedbackWindows = new Map(); // canonicalPhone -> expiresAtMs (48h)
     }
 
     async init() {
@@ -458,7 +472,9 @@ class OptOutStore {
                 [this.sessionId]
             );
             for (const row of res.rows) {
-                this.set.add(row.phone);
+                for (const v of expandOptOutPhoneVariants(row.phone)) {
+                    this.set.add(v);
+                }
             }
         } catch (err) {
             console.warn('⚠️ Chargement opt-outs échoué (mode mémoire) :', err.message);
@@ -466,13 +482,42 @@ class OptOutStore {
     }
 
     isOptedOut(phone) {
-        return this.set.has(String(phone).replace(/\D/g, ''));
+        const variants = expandOptOutPhoneVariants(phone);
+        return variants.some((v) => this.set.has(v));
     }
 
-    async optOut(phone, reason = 'user_stop') {
-        const clean = String(phone).replace(/\D/g, '');
-        if (!clean) return;
-        this.set.add(clean);
+    isAwaitingFeedback(phone) {
+        const variants = expandOptOutPhoneVariants(phone);
+        const now = Date.now();
+        for (const v of variants) {
+            const exp = this.feedbackWindows.get(v);
+            if (exp && exp > now) return true;
+        }
+        return false;
+    }
+
+    consumeFeedbackWindow(phone) {
+        for (const v of expandOptOutPhoneVariants(phone)) {
+            this.feedbackWindows.delete(v);
+        }
+    }
+
+    async optOut(phone, reason = 'user_stop', { openFeedbackWindow = true } = {}) {
+        const variants = expandOptOutPhoneVariants(phone);
+        if (variants.length === 0) return;
+
+        const formatted = formatPhoneNumber(phone);
+        const canonical = formatted?.isValid && formatted.full ? formatted.full : variants[0];
+        const feedbackExp = Date.now() + 48 * 60 * 60 * 1000;
+
+        for (const v of variants) {
+            this.set.add(v);
+            if (openFeedbackWindow) {
+                this.feedbackWindows.set(v, feedbackExp);
+            } else {
+                this.feedbackWindows.delete(v);
+            }
+        }
 
         if (this.dbContext?.active && this.dbContext?.pool) {
             try {
@@ -481,7 +526,7 @@ class OptOutStore {
                      VALUES ($1, $2, $3, NOW())
                      ON CONFLICT (session_id, phone)
                      DO UPDATE SET reason = EXCLUDED.reason, updated_at = NOW()`,
-                    [this.sessionId, clean, reason]
+                    [this.sessionId, canonical, reason]
                 );
             } catch (err) {
                 console.warn('⚠️ Sauvegarde opt-out BD échouée :', err.message);
@@ -490,15 +535,18 @@ class OptOutStore {
     }
 
     async optIn(phone) {
-        const clean = String(phone).replace(/\D/g, '');
-        if (!clean) return;
-        this.set.delete(clean);
+        const variants = expandOptOutPhoneVariants(phone);
+        if (variants.length === 0) return;
+        for (const v of variants) {
+            this.set.delete(v);
+            this.feedbackWindows.delete(v);
+        }
 
         if (this.dbContext?.active && this.dbContext?.pool) {
             try {
                 await this.dbContext.pool.query(
-                    'DELETE FROM whatsapp_optouts WHERE session_id = $1 AND phone = $2',
-                    [this.sessionId, clean]
+                    'DELETE FROM whatsapp_optouts WHERE session_id = $1 AND phone = ANY($2::text[])',
+                    [this.sessionId, variants]
                 );
             } catch (err) {
                 console.warn('⚠️ Suppression opt-out BD échouée :', err.message);
@@ -626,7 +674,7 @@ class OutboxQueue {
         }
     }
 
-    async enqueue({ providerRef = null, phone, legacyFallback = null, items, isSync = false }) {
+    async enqueue({ providerRef = null, phone, legacyFallback = null, items, isSync = false, allowOptedOutReply = false }) {
         // 1. Idempotence sur provider_ref
         if (providerRef) {
             const existingMem = this.providerRefIndex.get(providerRef);
@@ -663,6 +711,7 @@ class OutboxQueue {
             legacyFallback: legacyFallback || null,
             items,
             isSync: Boolean(isSync),
+            allowOptedOutReply: Boolean(allowOptedOutReply),
             status: 'pending',
             attempts: 0
         };
@@ -759,7 +808,13 @@ class OutboxQueue {
                 const [job] = this.jobs.splice(chosenIndex, 1);
 
                 // Défense en profondeur : ne jamais expédier un job remis en file pour un numéro désinscrit (STOP)
-                if (this.optOutStore && typeof this.optOutStore.isOptedOut === 'function' && this.optOutStore.isOptedOut(job.phone)) {
+                // (sauf réponse directe post-STOP / OTP explicitement autorisée via allowOptedOutReply)
+                if (
+                    !job.allowOptedOutReply &&
+                    this.optOutStore &&
+                    typeof this.optOutStore.isOptedOut === 'function' &&
+                    this.optOutStore.isOptedOut(job.phone)
+                ) {
                     const optOutMsg = 'Destinataire désinscrit (STOP)';
                     job.status = 'failed';
                     this._rememberFailedJob(job, optOutMsg);
@@ -941,6 +996,51 @@ class OutboxQueue {
             } catch (e) { }
         }
         return { clearedCount };
+    }
+
+    async cancelPendingForPhone(phone, reason = 'Destinataire désinscrit (STOP)') {
+        const variants = expandOptOutPhoneVariants(phone);
+        if (variants.length === 0) return { cancelledCount: 0 };
+        const variantSet = new Set(variants);
+
+        let cancelledCount = 0;
+        const remaining = [];
+        for (const job of this.jobs) {
+            const jobVariants = expandOptOutPhoneVariants(job.phone);
+            const matches = jobVariants.some((v) => variantSet.has(v));
+            if (matches && !job.allowOptedOutReply) {
+                cancelledCount += 1;
+                job.status = 'failed';
+                this._rememberFailedJob(job, reason);
+                const waiter = this.waiters.get(job.id);
+                if (waiter) {
+                    this.waiters.delete(job.id);
+                    waiter.reject(new Error(`Annulé (${reason})`));
+                }
+                await this._updateDbStatus(job, 'failed', reason);
+                if (this.onJobStatus) {
+                    await this.onJobStatus({ job, status: 'failed', error: reason }).catch(() => { });
+                }
+            } else {
+                remaining.push(job);
+            }
+        }
+        this.jobs = remaining;
+
+        if (this.dbContext?.active && this.dbContext?.pool) {
+            try {
+                const dbRes = await this.dbContext.pool.query(
+                    `UPDATE whatsapp_outbox
+                     SET status = 'failed', last_error = $2, updated_at = NOW()
+                     WHERE session_id = $1 AND status = 'pending' AND phone = ANY($3::text[])`,
+                    [this.sessionId, reason, variants]
+                );
+                if (dbRes?.rowCount > cancelledCount) {
+                    cancelledCount = dbRes.rowCount;
+                }
+            } catch (e) { }
+        }
+        return { cancelledCount };
     }
 
     /**

@@ -279,9 +279,38 @@ async function deliverOutboxJob(job) {
 }
 
 // ── Commandes système intégrées (STOP / START / AIDE) ──────────────────────
-const STOP_COMMANDS = new Set(['stop', 'arret', 'arrêt', 'desinscrire', 'désinscrire', 'unsubscribe']);
-const START_COMMANDS = new Set(['start', 'reprendre', 'inscrire', 'activer', 'subscribe']);
+const STOP_COMMANDS = new Set([
+    'stop', 'stop!', 'stop.', 'arret', 'arrêt', 'arreter', 'arretez', 'arrêtez',
+    'desinscrire', 'désinscrire', 'desabonner', 'désabonner', 'unsubscribe', 'optout', 'opt-out'
+]);
+const NATURAL_STOP_PATTERNS = [
+    { label: 'STOP', regex: /^(?:(?:ok|d'accord|bon|non|merci)\b[\s,]*){0,3}stop(?:\s+(?:svp|s'il vous plait|stp|merci|pub|messages?|notifications?))?[\s!.,?]*$/i },
+    { label: 'NE_PLUS_ENVOYER', regex: /\b(?:ne\s+(?:m'|me\s+)?envoy(?:ez|er)\s+plus|n'envoy(?:ez|er)\s+plus|ne\s+plus\s+(?:m'|me\s+)?(?:envoyer|ecrire|contacter|relancer|deranger))\b/i },
+    { label: 'NE_PLUS_RECEVOIR', regex: /\b(?:je\s+)?ne\s+(?:veux|souhaite|desire)\s+plus\s+recevoir\b|\bplus\s+de\s+(?:messages?|pub(?:licites?)?|notifications?|relances?)\b/i },
+    { label: 'DESINSCRIPTION', regex: /\b(?:desinscri(?:re|vez|ption)|desabonn(?:er|ez|ement)|retir(?:er|ez)[\s-]*moi|supprim(?:er|ez)\s+mon\s+numero|enlev(?:er|ez)\s+mon\s+numero)\b/i },
+    { label: 'ARRETER_MESSAGES', regex: /\b(?:arret(?:er|ez)|cesse(?:r|z))\s+(?:de\s+m'?(?:envoyer|ecrire|deranger)|vos\s+messages?|les\s+messages?|la\s+pub)\b/i },
+];
+const START_COMMANDS = new Set(['start', 'reprendre', 'inscrire', 'réinscrire', 'reinscrire', 'activer', 'réactiver', 'reactiver', 'subscribe']);
 const HELP_COMMANDS = new Set(['aide', 'help', '?']);
+
+function detectStopCommand(rawText) {
+    const norm = String(rawText || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[’'`]/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!norm || norm.length > 220) return null;
+    const stripped = norm.replace(/[!.,?;:]+$/g, '').trim();
+    if (STOP_COMMANDS.has(norm) || STOP_COMMANDS.has(stripped)) {
+        return stripped.toUpperCase() || 'STOP';
+    }
+    for (const p of NATURAL_STOP_PATTERNS) {
+        if (p.regex.test(norm)) return p.label;
+    }
+    return null;
+}
 
 async function sendDirectSystemReply(jid, text) {
     if (!sock || !botReady) return;
@@ -299,32 +328,56 @@ async function sendDirectSystemReply(jid, text) {
     }
 }
 
-async function handleSystemCommand(normalizedText, remoteJid, senderPhone) {
-    if (STOP_COMMANDS.has(normalizedText)) {
-        await optOutStore.optOut(senderPhone, 'user_stop');
+async function handleSystemCommand(normalizedText, remoteJid, senderPhone, rawText = '', pushName = '') {
+    const stopKeyword = detectStopCommand(rawText || normalizedText);
+    if (stopKeyword) {
+        await optOutStore.optOut(senderPhone, `user_stop:${stopKeyword}`, { openFeedbackWindow: true });
+        if (outboxQueue && typeof outboxQueue.cancelPendingForPhone === 'function') {
+            const cancelled = await outboxQueue.cancelPendingForPhone(senderPhone, 'Destinataire désinscrit (STOP)');
+            if (cancelled.cancelledCount > 0) {
+                console.log(`🛑 [STOP] ${cancelled.cancelledCount} message(s) en attente annulé(s) immédiatement pour ${senderPhone}.`);
+            }
+        }
+        const firstName = String(pushName || '').trim().split(/\s+/)[0] || '';
+        const salutation = firstName && firstName.length >= 2 ? `cher collègue ${firstName}` : 'cher collègue';
         await sendDirectSystemReply(
             remoteJid,
-            `✅ Vous êtes désinscrit(e) des notifications de *${config.appName}*.\n\nEnvoyez *START* à tout moment pour réactiver le service.`
+            [
+                `✅ C'est bien noté, ${salutation}. Vous ne recevrez plus nos messages promotionnels ni nos relances automatiques de *${config.appName}*.`,
+                ``,
+                `Si vous avez 30 secondes *(totalement facultatif)*, pourriez-vous nous dire en une phrase :`,
+                `• Qu'est-ce que vous n'avez pas aimé sur *PrepareCours.com* ?`,
+                `• Ou comment pourrions-nous mieux vous aider à vous y retrouver ?`,
+                ``,
+                `Votre avis est précieux pour améliorer nos services pour les enseignants du Bénin 🙏.`,
+                `_(Envoyez *START* à tout moment si vous souhaitez réactiver nos conseils.)_`
+            ].join('\n')
         );
         sendWebhook({
             event: 'opt_out',
             from: remoteJid,
             phone: senderPhone,
+            pushName: pushName || '',
+            text: rawText || normalizedText,
+            triggerKeyword: stopKeyword,
+            promptSentByBot: true,
             timestamp: Math.floor(Date.now() / 1000)
         }).catch(() => { });
         return true;
     }
 
-    if (START_COMMANDS.has(normalizedText)) {
+    const cleanStart = normalizedText.replace(/[!.,?;:]+$/g, '').trim();
+    if (START_COMMANDS.has(cleanStart)) {
         await optOutStore.optIn(senderPhone);
         await sendDirectSystemReply(
             remoteJid,
-            `🎓 Bienvenue sur *${config.appName}* !\n\nVotre abonnement est actif. Posez votre question par texte, note vocale, photo d'exercice ou document PDF.\n\nEnvoyez *AIDE* pour voir les options ou *STOP* pour vous désinscrire.`
+            `🎓 Bienvenue à nouveau sur *${config.appName}* !\n\nVos notifications sont réactivées. Envoyez *STOP* à tout moment si vous souhaitez les suspendre.`
         );
         sendWebhook({
             event: 'opt_in',
             from: remoteJid,
             phone: senderPhone,
+            pushName: pushName || '',
             timestamp: Math.floor(Date.now() / 1000)
         }).catch(() => { });
         return true;
@@ -612,12 +665,31 @@ async function connectToWhatsApp() {
                 const normalizedCmd = (parsed.text || '').trim().toLowerCase();
 
                 // 3. Commandes système (STOP / START / AIDE)
-                if (normalizedCmd && await handleSystemCommand(normalizedCmd, remoteJid, senderPhone)) {
+                if (normalizedCmd && await handleSystemCommand(normalizedCmd, remoteJid, senderPhone, parsed.text || '', msg.pushName || '')) {
                     continue;
                 }
 
-                // 4. Ignorer les utilisateurs désinscrits tant qu'ils n'ont pas renvoyé START
+                // 4. Utilisateur désinscrit (STOP) :
+                //    - s'il répond à notre demande d'avis dans la fenêtre de 48h -> transmettre UNE FOIS au backend EDU-IA
+                //    - sinon -> silence complet tant qu'il n'a pas renvoyé START
                 if (optOutStore.isOptedOut(senderPhone)) {
+                    if (optOutStore.isAwaitingFeedback(senderPhone) && parsed.text && parsed.text.trim().length >= 2) {
+                        optOutStore.consumeFeedbackWindow(senderPhone);
+                        console.log(`💬 [${config.appName}] Avis post-STOP reçu de ${senderPhone}, transmission au backend EDU-IA.`);
+                        if (config.webhookUrl) {
+                            sendWebhook({
+                                event: 'message_received',
+                                isOptedOutFeedback: true,
+                                messageId: messageId || null,
+                                from: remoteJid,
+                                phone: senderPhone,
+                                pushName: msg.pushName || '',
+                                messageType: parsed.messageType,
+                                text: parsed.text,
+                                timestamp: msg.messageTimestamp
+                            }).catch(() => { });
+                        }
+                    }
                     continue;
                 }
 
@@ -984,7 +1056,7 @@ app.get('/favicon.ico', (req, res) => res.status(204).end());
 // ── API d'envoi asynchrone & multimodale ───────────────────────────────────
 app.post('/api/send-message', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
     try {
-        const { provider_ref: providerRef, phone, sync } = req.body || {};
+        const { provider_ref: providerRef, phone, sync, initiationType, allowOptedOutReply } = req.body || {};
 
         if (!phone) {
             return res.status(400).json({ error: 'phone requis' });
@@ -998,7 +1070,12 @@ app.post('/api/send-message', apiRateLimitMiddleware, checkApiSecret, async (req
             });
         }
 
-        if (optOutStore && optOutStore.isOptedOut(formatted.full)) {
+        const isExemptFromOptOut =
+            allowOptedOutReply === true ||
+            initiationType === 'REPLY_INBOUND' ||
+            initiationType === 'USER_REQUESTED_OTP';
+
+        if (!isExemptFromOptOut && optOutStore && optOutStore.isOptedOut(formatted.full)) {
             return res.status(403).json({
                 error: 'Destinataire désinscrit (STOP)',
                 phone: formatted.full
@@ -1022,7 +1099,8 @@ app.post('/api/send-message', apiRateLimitMiddleware, checkApiSecret, async (req
             phone: formatted.full,
             legacyFallback: formatted.legacyFallback,
             items,
-            isSync: wantSync
+            isSync: wantSync,
+            allowOptedOutReply: isExemptFromOptOut
         });
 
         if (duplicate) {
@@ -1072,8 +1150,11 @@ app.post('/api/opt-out', apiRateLimitMiddleware, checkApiSecret, async (req, res
     if (!formatted.isValid) {
         return res.status(400).json({ error: 'Format de numéro invalide', details: formatted.error });
     }
-    await optOutStore.optOut(formatted.full, req.body?.reason || 'api_opt_out');
-    return res.json({ success: true, phone: formatted.full, optedOut: true });
+    await optOutStore.optOut(formatted.full, req.body?.reason || 'api_opt_out', { openFeedbackWindow: false });
+    const cancelled = outboxQueue && typeof outboxQueue.cancelPendingForPhone === 'function'
+        ? await outboxQueue.cancelPendingForPhone(formatted.full, 'Destinataire désinscrit (STOP)')
+        : { cancelledCount: 0 };
+    return res.json({ success: true, phone: formatted.full, optedOut: true, cancelledPendingCount: cancelled.cancelledCount });
 });
 
 app.post('/api/opt-in', apiRateLimitMiddleware, checkApiSecret, async (req, res) => {
